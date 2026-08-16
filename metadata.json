@@ -1,0 +1,6 @@
+{
+  "name": "Petzora",
+  "description": "E-commerce premium e totalmente responsivo para produtos de pets com design elegante e moderno.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
