@@ -7,6 +7,7 @@ import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import nodemailer from "nodemailer";
 import { z } from "zod";
+import { INITIAL_PRODUCTS } from "./src/data/products";
 
 const app = express();
 const PORT = 3000;
@@ -35,11 +36,45 @@ app.use((req, res, next) => {
   res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
   res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
   res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
-  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+
+  // Vite's dev server needs inline/eval scripts; the production bundle does not,
+  // so the strict policy is only relaxed outside production.
+  const scriptSrc = IS_PRODUCTION
+    ? "script-src 'self' https://sdk.mercadopago.com https://*.mercadopago.com"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://sdk.mercadopago.com https://*.mercadopago.com";
+
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://sdk.mercadopago.com https://www.mercadopago.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://api.mercadopago.com https://*.mercadopago.com https://api.ipify.org;"
+    [
+      "default-src 'self'",
+      scriptSrc,
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com",
+      "img-src 'self' data: https:",
+      "connect-src 'self' https://api.mercadopago.com https://*.mercadopago.com https://viacep.com.br",
+      "frame-src https://*.mercadopago.com",
+      "frame-ancestors 'self'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "object-src 'none'"
+    ].join("; ")
   );
+
+  // Only API answers carry private data; static assets keep their normal caching.
+  if (req.path.startsWith("/api/")) {
+    res.setHeader("Cache-Control", "no-store");
+  }
+  next();
+});
+
+// Security: block any attempt to download the local data stores. In development
+// the Vite middleware serves the project directory, so this guard runs before it.
+const BLOCKED_PATH_PATTERN = /(^\/\.data(\/|$))|(^\/\.env)|(\/(users|orders|products)\.json$)/i;
+app.use((req, res, next) => {
+  if (BLOCKED_PATH_PATTERN.test(decodeURIComponent(req.path))) {
+    console.warn(`[SECURITY AUDIT] Tentativa de acesso a arquivo interno bloqueada: ${req.path}`);
+    return res.status(404).send("Not found");
+  }
   next();
 });
 
@@ -145,6 +180,16 @@ const resetPasswordZodSchema = z.object({
   password: z.string().min(6, "Mínimo 6 caracteres").max(100)
 });
 
+// Escapes user supplied values before they are interpolated into HTML e-mails.
+function escapeHtml(value: any): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // Input sanitizer helper for server
 function sanitizeInput(str: any): string {
   if (typeof str !== "string") return "";
@@ -154,15 +199,58 @@ function sanitizeInput(str: any): string {
     .trim();
 }
 
-// Password hashing with Pepper & Salt + Constant-time string verification
+// Password hashing: scrypt (memory-hard) with a random per-user salt and a
+// server side pepper. SHA-256 is only kept to recognise and upgrade hashes
+// created by earlier versions.
 const SERVER_PEPPER = process.env.PASSWORD_PEPPER || "petzora_sec_pepper_v2_2026";
+const SCRYPT_KEYLEN = 64;
+const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 };
 
-function hashPassword(password: string, salt: string = "petzora_user_salt"): string {
+function hashPassword(password: string, salt?: string): string {
+  const saltHex = salt || crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(`${password || ""}::${SERVER_PEPPER}`, saltHex, SCRYPT_KEYLEN, {
+    N: SCRYPT_PARAMS.N,
+    r: SCRYPT_PARAMS.r,
+    p: SCRYPT_PARAMS.p,
+    maxmem: 64 * 1024 * 1024
+  });
+  return `scrypt$${SCRYPT_PARAMS.N}$${SCRYPT_PARAMS.r}$${SCRYPT_PARAMS.p}$${saltHex}$${derived.toString("hex")}`;
+}
+
+// Legacy formats: sha256 of "password::salt::pepper" (v2) and bare sha256 (v1).
+function legacySaltedHash(password: string, salt: string): string {
   return crypto.createHash("sha256").update(`${password || ""}::${salt}::${SERVER_PEPPER}`).digest("hex");
 }
 
 function legacyHashPassword(password: string): string {
   return crypto.createHash("sha256").update(password || "").digest("hex");
+}
+
+// Verifies a password against any supported hash format.
+// Returns whether it matched and whether the stored hash should be upgraded.
+function verifyPassword(password: string, stored: string, userId: string): { valid: boolean; needsUpgrade: boolean } {
+  if (!stored) return { valid: false, needsUpgrade: false };
+
+  if (stored.startsWith("scrypt$")) {
+    const [, nStr, rStr, pStr, saltHex, hashHex] = stored.split("$");
+    try {
+      const derived = crypto.scryptSync(`${password || ""}::${SERVER_PEPPER}`, saltHex, SCRYPT_KEYLEN, {
+        N: Number(nStr),
+        r: Number(rStr),
+        p: Number(pStr),
+        maxmem: 64 * 1024 * 1024
+      });
+      return { valid: safeCompare(hashHex, derived.toString("hex")), needsUpgrade: false };
+    } catch {
+      return { valid: false, needsUpgrade: false };
+    }
+  }
+
+  if (safeCompare(stored, legacySaltedHash(password, userId)) || safeCompare(stored, legacyHashPassword(password))) {
+    return { valid: true, needsUpgrade: true };
+  }
+
+  return { valid: false, needsUpgrade: false };
 }
 
 function safeCompare(a: string, b: string): boolean {
@@ -309,11 +397,68 @@ console.log(`- Public Key: ${pubKey ? `${pubKey.substring(0, 12)}...` : "NOT FOU
 console.log(`- Access Token: ${tokenVal ? `APP_USR-...${tokenVal.substring(tokenVal.length - 12)}` : "NOT FOUND"}`);
 console.log("----------------------------------------");
 
-const notifiedPayments = new Set<string>();
-const approvedPayments = new Set<string>();
-const mockPaymentsCreated = new Map<string, number>();
+// Bounded in-memory payment bookkeeping. Unbounded sets would grow with every
+// payment until the process runs out of memory.
+const PAYMENT_MEMORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const PAYMENT_MEMORY_MAX_ENTRIES = 20000;
 
-const ORDERS_FILE = path.join(process.cwd(), "orders.json");
+function rememberPayment(store: Map<string, number>, id: string) {
+  store.set(String(id), Date.now());
+  if (store.size > PAYMENT_MEMORY_MAX_ENTRIES) {
+    const oldest = [...store.entries()].sort((a, b) => a[1] - b[1]).slice(0, Math.floor(store.size / 4));
+    for (const [key] of oldest) store.delete(key);
+  }
+}
+
+const notifiedPayments = new Map<string, number>();
+const approvedPayments = new Map<string, number>();
+const sandboxPayments = new Map<string, number>();
+
+setInterval(() => {
+  const cutoff = Date.now() - PAYMENT_MEMORY_TTL_MS;
+  for (const store of [notifiedPayments, approvedPayments, sandboxPayments]) {
+    for (const [key, timestamp] of store.entries()) {
+      if (timestamp < cutoff) store.delete(key);
+    }
+  }
+}, 60 * 60 * 1000);
+
+// Password reset codes are also capped so the map cannot be inflated by spam.
+const PASSWORD_RESET_MAX_ENTRIES = 5000;
+function rememberResetCode(email: string, entry: { code: string; expires: number; attempts: number }) {
+  if (passwordResetCodes.size > PASSWORD_RESET_MAX_ENTRIES) {
+    const now = Date.now();
+    for (const [key, value] of passwordResetCodes.entries()) {
+      if (value.expires < now) passwordResetCodes.delete(key);
+    }
+  }
+  passwordResetCodes.set(email, entry);
+}
+
+// Data files live in a dedicated directory: they hold password hashes and
+// customer PII and must never sit next to the files the dev server exposes.
+const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), ".data");
+try {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+} catch (error) {
+  console.error("Não foi possível criar o diretório de dados:", error);
+}
+
+// One-time migration of stores written by earlier versions in the project root.
+for (const legacyName of ["users.json", "orders.json", "products.json"]) {
+  const legacyPath = path.join(process.cwd(), legacyName);
+  const targetPath = path.join(DATA_DIR, legacyName);
+  try {
+    if (fs.existsSync(legacyPath) && !fs.existsSync(targetPath)) {
+      fs.renameSync(legacyPath, targetPath);
+      console.log(`[DADOS] ${legacyName} movido para ${DATA_DIR}`);
+    }
+  } catch (error) {
+    console.error(`Falha ao migrar ${legacyName}:`, error);
+  }
+}
+
+const ORDERS_FILE = path.join(DATA_DIR, "orders.json");
 
 // Helper to load orders from orders.json
 function loadOrdersFromServer(): any[] {
@@ -337,7 +482,7 @@ function saveOrdersToServer(orders: any[]) {
   }
 }
 
-const USERS_FILE = path.join(process.cwd(), "users.json");
+const USERS_FILE = path.join(DATA_DIR, "users.json");
 
 // Helper to load users from users.json
 function loadUsersFromServer(): any[] {
@@ -384,7 +529,7 @@ function loadUsersFromServer(): any[] {
       email: ADMIN_EMAIL,
       phone: "(11) 98888-7777",
       role: "admin",
-      passwordHash: hashPassword(seededAdminPassword, "user-admin"),
+      passwordHash: hashPassword(seededAdminPassword),
       addresses: [],
       wishlist: [],
       orders: []
@@ -402,6 +547,171 @@ function saveUsersToServer(users: any[]) {
     console.error("Error writing users.json:", error);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Product catalog: the server is the single source of truth for prices.
+// Amounts sent by the browser are never trusted; every charge and every stored
+// order is recomputed from this catalog.
+// ---------------------------------------------------------------------------
+const PRODUCTS_FILE = path.join(DATA_DIR, "products.json");
+
+function loadProducts(): any[] {
+  try {
+    if (fs.existsSync(PRODUCTS_FILE)) {
+      return JSON.parse(fs.readFileSync(PRODUCTS_FILE, "utf-8"));
+    }
+  } catch (error) {
+    console.error("Error reading products.json:", error);
+  }
+  saveProducts(INITIAL_PRODUCTS as any[]);
+  return INITIAL_PRODUCTS as any[];
+}
+
+function saveProducts(products: any[]) {
+  try {
+    fs.writeFileSync(PRODUCTS_FILE, JSON.stringify(products, null, 2), "utf-8");
+  } catch (error) {
+    console.error("Error writing products.json:", error);
+  }
+}
+
+const FREE_SHIPPING_FEE = 0;
+const AUTO_DISCOUNT_MIN_SUBTOTAL = 99;
+const AUTO_DISCOUNT_RATE = 0.1;
+
+function roundCurrency(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+interface PricedOrder {
+  items: Array<{ productId: string; name: string; unitPrice: number; quantity: number; imageUrl: string }>;
+  subtotal: number;
+  discount: number;
+  shipping: number;
+  total: number;
+}
+
+// Recomputes an order from the catalog. Throws when the cart is unusable.
+function priceOrder(rawItems: any): PricedOrder {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw new Error("Carrinho vazio ou inválido.");
+  }
+  if (rawItems.length > 50) {
+    throw new Error("Carrinho excede o número máximo de itens.");
+  }
+
+  const catalog = loadProducts();
+  const items = rawItems.map((raw: any) => {
+    const productId = String(raw?.productId ?? raw?.id ?? "");
+    const product = catalog.find((p) => p.id === productId);
+    if (!product) {
+      throw new Error(`Produto não encontrado no catálogo: ${productId || "sem id"}.`);
+    }
+
+    const quantity = Math.floor(Number(raw?.quantity));
+    if (!Number.isFinite(quantity) || quantity < 1 || quantity > 99) {
+      throw new Error(`Quantidade inválida para o produto ${product.name}.`);
+    }
+
+    return {
+      productId: product.id,
+      name: product.name,
+      unitPrice: Number(product.price),
+      quantity,
+      imageUrl: product.images?.[0] || ""
+    };
+  });
+
+  const subtotal = roundCurrency(items.reduce((acc, item) => acc + item.unitPrice * item.quantity, 0));
+  const discount = subtotal >= AUTO_DISCOUNT_MIN_SUBTOTAL ? roundCurrency(subtotal * AUTO_DISCOUNT_RATE) : 0;
+  const shipping = FREE_SHIPPING_FEE;
+  const total = roundCurrency(subtotal - discount + shipping);
+
+  if (total <= 0) {
+    throw new Error("Valor total inválido para cobrança.");
+  }
+
+  return { items, subtotal, discount, shipping, total };
+}
+
+// API: Public catalog
+app.get("/api/products", (req, res) => {
+  res.json(loadProducts());
+});
+
+const productZodSchema = z.object({
+  id: z.string().min(1).max(80).optional(),
+  name: z.string().min(1).max(300),
+  price: z.number().positive().max(1000000),
+  originalPrice: z.number().positive().max(1000000).optional(),
+  rating: z.number().min(0).max(5).optional(),
+  reviewCount: z.number().int().min(0).optional(),
+  images: z.array(z.string().url().max(2000)).min(1).max(12),
+  category: z.enum(["dog", "cat"]),
+  tag: z.string().max(60).optional(),
+  description: z.string().max(6000).optional(),
+  benefits: z.array(z.string().max(400)).max(30).optional(),
+  specifications: z.record(z.string(), z.string().max(400)).optional(),
+  stock: z.number().int().min(0).max(1000000),
+  questions: z.array(z.object({ question: z.string().max(400), answer: z.string().max(2000) })).max(30).optional()
+});
+
+// API: Create catalog entry (administrator only)
+app.post("/api/products", requireAuth, requireAdmin, (req, res) => {
+  const parseResult = productZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    return res.status(400).json({ error: parseResult.error.issues[0]?.message || "Dados de produto inválidos." });
+  }
+
+  const products = loadProducts();
+  const product = {
+    rating: 5,
+    reviewCount: 0,
+    description: "",
+    benefits: [],
+    specifications: {},
+    questions: [],
+    ...parseResult.data,
+    id: parseResult.data.id || `prod-${Date.now()}`
+  };
+
+  if (products.some((p) => p.id === product.id)) {
+    return res.status(409).json({ error: "Já existe um produto com este identificador." });
+  }
+
+  products.unshift(product);
+  saveProducts(products);
+  res.json({ success: true, product });
+});
+
+// API: Update catalog entry (administrator only)
+app.put("/api/products/:id", requireAuth, requireAdmin, (req, res) => {
+  const parseResult = productZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    return res.status(400).json({ error: parseResult.error.issues[0]?.message || "Dados de produto inválidos." });
+  }
+
+  const products = loadProducts();
+  const index = products.findIndex((p) => p.id === req.params.id);
+  if (index === -1) {
+    return res.status(404).json({ error: "Produto não encontrado." });
+  }
+
+  products[index] = { ...products[index], ...parseResult.data, id: products[index].id };
+  saveProducts(products);
+  res.json({ success: true, product: products[index] });
+});
+
+// API: Remove catalog entry (administrator only)
+app.delete("/api/products/:id", requireAuth, requireAdmin, (req, res) => {
+  const products = loadProducts();
+  const remaining = products.filter((p) => p.id !== req.params.id);
+  if (remaining.length === products.length) {
+    return res.status(404).json({ error: "Produto não encontrado." });
+  }
+  saveProducts(remaining);
+  res.json({ success: true });
+});
 
 // Helper to update order status by payment ID
 function updateOrderStatusByPaymentId(paymentId: string, status: string) {
@@ -441,8 +751,9 @@ async function sendAdminNotification(orderData: {
     zipCode: string;
   };
 }) {
-  const itemsText = orderData.items.map(item => `- ${item.name} (Qtd: ${item.quantity}) - R$ ${item.price.toFixed(2)}`).join("\n");
-  const itemsHtml = orderData.items.map(item => `<li><strong>${item.name}</strong> - Quantidade: ${item.quantity}</li>`).join("");
+  const itemsHtml = orderData.items
+    .map(item => `<li><strong>${escapeHtml(item.name)}</strong> - Quantidade: ${escapeHtml(item.quantity)}</li>`)
+    .join("");
 
   const addressString = orderData.shippingAddress
     ? `${orderData.shippingAddress.street}, ${orderData.shippingAddress.number}${orderData.shippingAddress.complement ? `, ${orderData.shippingAddress.complement}` : ""}, Bairro: ${orderData.shippingAddress.neighborhood}, Cidade: ${orderData.shippingAddress.city}, Estado: ${orderData.shippingAddress.state} - CEP: ${orderData.shippingAddress.zipCode}`
@@ -450,12 +761,12 @@ async function sendAdminNotification(orderData: {
 
   const emailBody = `
     <h2>Notificação de Venda Confirmada - Petzora</h2>
-    <p><strong>Nome do Cliente:</strong> ${orderData.buyer.name}</p>
-    <p><strong>Endereço de Entrega:</strong> ${addressString}</p>
+    <p><strong>Nome do Cliente:</strong> ${escapeHtml(orderData.buyer.name)}</p>
+    <p><strong>Endereço de Entrega:</strong> ${escapeHtml(addressString)}</p>
     <h3>Produto(s) Comprado(s):</h3>
     <ul>${itemsHtml}</ul>
-    <p><strong>Valor Total:</strong> R$ ${orderData.total.toFixed(2).replace('.', ',')}</p>
-    <p><strong>Número de Telefone:</strong> ${orderData.buyer.phone}</p>
+    <p><strong>Valor Total:</strong> R$ ${escapeHtml(orderData.total.toFixed(2).replace('.', ','))}</p>
+    <p><strong>Número de Telefone:</strong> ${escapeHtml(orderData.buyer.phone)}</p>
   `;
 
   const smsText = `Petzora: Nova venda #${orderData.orderId}! Prod: ${orderData.items.map(i => `${i.name} (x${i.quantity})`).join(", ")}. Valor: R$ ${orderData.total.toFixed(2)}. Cliente: ${orderData.buyer.name}. Endereco: ${addressString}`;
@@ -605,20 +916,17 @@ app.post("/api/login", loginRateLimiter, (req, res) => {
     });
   }
 
-  // Verify salted hash with timing-safe comparison (with automatic legacy hash upgrade)
-  const currentSaltedHash = hashPassword(password, user.id);
-  const legacyHash = legacyHashPassword(password);
+  // Timing-safe verification with transparent upgrade of legacy SHA-256 hashes
+  const { valid, needsUpgrade } = verifyPassword(password, user.passwordHash, user.id);
 
-  let isMatch = safeCompare(user.passwordHash, currentSaltedHash);
-  if (!isMatch && safeCompare(user.passwordHash, legacyHash)) {
-    // Automatically upgrade password to salted hash
-    user.passwordHash = currentSaltedHash;
-    saveUsersToServer(users);
-    isMatch = true;
+  if (!valid) {
+    return res.status(401).json({ error: "E-mail ou senha incorretos." });
   }
 
-  if (!isMatch) {
-    return res.status(401).json({ error: "E-mail ou senha incorretos." });
+  if (needsUpgrade) {
+    user.passwordHash = hashPassword(password);
+    saveUsersToServer(users);
+    console.log(`[SECURITY] Hash de senha migrado para scrypt: ${user.id}`);
   }
 
   issueSession(res, user);
@@ -672,7 +980,7 @@ app.post("/api/register", registerRateLimiter, (req, res) => {
     // Self-registration never grants elevated privileges; the administrator
     // account is provisioned by the server seed only.
     role: "customer",
-    passwordHash: hashPassword(password, newUserId),
+    passwordHash: hashPassword(password),
     addresses: [],
     wishlist: [],
     orders: []
@@ -702,8 +1010,15 @@ app.post("/api/forgot-password", forgotPasswordLimiter, async (req, res) => {
   const users = loadUsersFromServer();
   const user = users.find((u) => u.email.toLowerCase().trim() === normalizedEmail);
 
+  // Always answer the same way: telling the caller whether an address exists
+  // would turn this endpoint into an account enumeration oracle.
+  const genericResponse = {
+    success: true,
+    message: "Se este e-mail estiver cadastrado, enviaremos um código de verificação em instantes."
+  };
+
   if (!user) {
-    return res.status(404).json({ error: "E-mail não encontrado ou não cadastrado" });
+    return res.json(genericResponse);
   }
 
   // Cryptographically secure 6-digit verification code
@@ -711,11 +1026,12 @@ app.post("/api/forgot-password", forgotPasswordLimiter, async (req, res) => {
   // Set expiry to 10 minutes
   const expires = Date.now() + 10 * 60 * 1000;
 
-  passwordResetCodes.set(normalizedEmail, { code, expires, attempts: 0 });
+  rememberResetCode(normalizedEmail, { code, expires, attempts: 0 });
 
-  console.log(`=======================================================`);
-  console.log(`[SECURITY] CÓDIGO DE RECUPERAÇÃO PARA ${normalizedEmail}: ${code}`);
-  console.log(`=======================================================`);
+  if (!IS_PRODUCTION) {
+    // Recovery codes must never reach production logs.
+    console.log(`[DEV] Código de recuperação para ${normalizedEmail}: ${code}`);
+  }
 
   // Send recovery email
   try {
@@ -727,7 +1043,7 @@ app.post("/api/forgot-password", forgotPasswordLimiter, async (req, res) => {
     const emailBody = `
       <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #f0f0f0; border-radius: 12px;">
         <h2 style="color: #f97316; text-align: center;">Recuperação de Senha - Petzora</h2>
-        <p>Olá, <strong>${sanitizeInput(user.firstName)}</strong>!</p>
+        <p>Olá, <strong>${escapeHtml(user.firstName)}</strong>!</p>
         <p>Recebemos uma solicitação para redefinir a senha da sua conta na Petzora.</p>
         <p>Use o código de verificação abaixo para continuar com o processo de redefinição de senha:</p>
         <div style="background-color: #f3f4f6; padding: 15px; text-align: center; border-radius: 8px; margin: 20px 0;">
@@ -764,7 +1080,7 @@ app.post("/api/forgot-password", forgotPasswordLimiter, async (req, res) => {
     console.error("Erro ao enviar e-mail de recuperação:", err);
   }
 
-  return res.json({ success: true, message: "Código de verificação enviado com sucesso para o seu e-mail." });
+  return res.json(genericResponse);
 });
 
 // API: Verify verification code with Zod schema validation
@@ -822,6 +1138,14 @@ app.post("/api/reset-password", resetCodeLimiter, (req, res) => {
     return res.status(400).json({ error: "O código de verificação expirou." });
   }
 
+  // The attempt budget is enforced here too, otherwise the 6-digit code could be
+  // brute-forced straight through this endpoint.
+  resetData.attempts += 1;
+  if (resetData.attempts > 4) {
+    passwordResetCodes.delete(normalizedEmail);
+    return res.status(400).json({ error: "Muitas tentativas incorretas. Código invalidado por segurança." });
+  }
+
   if (!safeCompare(resetData.code, String(code).trim())) {
     return res.status(400).json({ error: "Código de verificação incorreto." });
   }
@@ -834,7 +1158,7 @@ app.post("/api/reset-password", resetCodeLimiter, (req, res) => {
   }
 
   // Update password with salted hash
-  users[userIndex].passwordHash = hashPassword(password, users[userIndex].id);
+  users[userIndex].passwordHash = hashPassword(password);
   delete users[userIndex].requiresPasswordReset;
   saveUsersToServer(users);
 
@@ -876,12 +1200,37 @@ app.post("/api/orders", paymentRateLimiter, requireAuth, (req: AuthedRequest, re
   // The owner of the order is taken from the session, not from the payload.
   newOrder.userEmail = req.authUser!.email;
 
-  // Check if this payment was already approved via polling/webhook
-  const paymentId = newOrder.paymentDetails?.paymentId;
-  if (paymentId && approvedPayments.has(String(paymentId))) {
-    newOrder.status = "processing";
-    console.log(`POST /api/orders: Automatically setting status of order ${newOrder.id} to processing due to pre-approved paymentId ${paymentId}`);
+  // Totals are recomputed from the catalog: whatever the browser sent is only a
+  // suggestion, so a tampered cart cannot store a discounted order.
+  let priced: PricedOrder;
+  try {
+    priced = priceOrder(newOrder.items);
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || "Itens do pedido inválidos." });
   }
+
+  newOrder.items = priced.items.map(item => ({
+    productId: item.productId,
+    name: item.name,
+    price: item.unitPrice,
+    quantity: item.quantity,
+    image: item.imageUrl
+  }));
+  newOrder.subtotal = priced.subtotal;
+  newOrder.discount = priced.discount;
+  newOrder.shipping = priced.shipping;
+  newOrder.total = priced.total;
+
+  // Never store card data, even if the client sends it by mistake.
+  if (newOrder.paymentDetails) {
+    delete newOrder.paymentDetails.cardNumber;
+    delete newOrder.paymentDetails.cvv;
+    delete newOrder.paymentDetails.expiry;
+  }
+
+  // An order is only "paid" when the gateway confirmed the payment.
+  const paymentId = newOrder.paymentDetails?.paymentId;
+  newOrder.status = paymentId && approvedPayments.has(String(paymentId)) ? "processing" : "pending";
 
   const allOrders = loadOrdersFromServer();
 
@@ -1169,45 +1518,80 @@ app.get("/api/mercadopago/config", (req, res) => {
   res.json({ publicKey });
 });
 
+// ---------------------------------------------------------------------------
+// Payments.
+// Rules that apply to every route below:
+//  - the charged amount is always recomputed from the server catalog;
+//  - a payment is only "approved" when Mercado Pago says so;
+//  - simulated payments require ALLOW_MOCK_PAYMENTS and never run in production.
+// ---------------------------------------------------------------------------
+const ALLOW_MOCK_PAYMENTS = process.env.ALLOW_MOCK_PAYMENTS === "true" && !IS_PRODUCTION;
+
+if (process.env.ALLOW_MOCK_PAYMENTS === "true" && IS_PRODUCTION) {
+  console.warn("⚠️ ALLOW_MOCK_PAYMENTS foi ignorado: pagamentos simulados são proibidos em produção.");
+}
+
+function missingGatewayResponse(res: express.Response) {
+  return res.status(503).json({
+    error: "Pagamentos indisponíveis no momento.",
+    details: "MERCADOPAGO_ACCESS_TOKEN não configurado. Configure as credenciais do Mercado Pago para processar cobranças reais."
+  });
+}
+
+// Builds the priced order or answers with a 400 describing the problem.
+function priceOrderOrFail(req: express.Request, res: express.Response): PricedOrder | null {
+  try {
+    return priceOrder(req.body?.items);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || "Não foi possível calcular o valor do pedido." });
+    return null;
+  }
+}
+
+function buildPayerPayload(payer: any, authEmail: string) {
+  return {
+    email: authEmail || payer?.email || "cliente@petzora.com.br",
+    first_name: sanitizeInput(payer?.first_name).slice(0, 60) || "Cliente",
+    last_name: sanitizeInput(payer?.last_name).slice(0, 60) || "Petzora",
+    identification: {
+      type: "CPF",
+      number: String(payer?.identification?.number || "").replace(/\D/g, "").slice(0, 11)
+    }
+  };
+}
+
 // API: Create checkout preference (Checkout Pro)
-app.post("/api/mercadopago/preference", paymentRateLimiter, async (req, res) => {
+app.post("/api/mercadopago/preference", paymentRateLimiter, requireAuth, async (req: AuthedRequest, res) => {
   const accessToken = getMPAccessToken();
-  const protocol = req.headers["x-forwarded-proto"] || "https";
-  const host = req.headers["host"] || "localhost:3000";
-  const baseUrl = `${protocol}://${host}`;
+  const priced = priceOrderOrFail(req, res);
+  if (!priced) return;
 
   if (!accessToken) {
-    console.warn("⚠️ MERCADOPAGO_ACCESS_TOKEN não configurada. Retornando Checkout Pro Simulado.");
-    return res.json({
-      id: `pref-mock-${Date.now()}`,
-      init_point: `${baseUrl}?payment_status=success`,
-      sandbox_init_point: `${baseUrl}?payment_status=success`
-    });
+    return missingGatewayResponse(res);
   }
+
   try {
-    const { items, payer, external_reference } = req.body;
-    
-    // Fallback/Default back URLs based on current host or standard URLs
+    const { payer, external_reference } = req.body;
     const protocol = req.headers["x-forwarded-proto"] || "https";
     const host = req.headers["host"] || "localhost:3000";
     const baseUrl = `${protocol}://${host}`;
 
     const body = {
-      items: items.map((item: any) => ({
-        id: item.id || "prod-id",
-        title: item.title || "Item Petzora",
-        quantity: Number(item.quantity) || 1,
-        unit_price: Number(item.unit_price),
+      items: priced.items.map((item) => ({
+        id: item.productId,
+        title: item.name,
+        quantity: item.quantity,
+        unit_price: item.unitPrice,
         currency_id: "BRL",
-        picture_url: item.picture_url || ""
+        picture_url: item.imageUrl
       })),
       payer: {
-        name: payer?.name || "Cliente Petzora",
-        surname: payer?.surname || "",
-        email: payer?.email || "cliente@petzora.com.br",
+        name: sanitizeInput(payer?.name).slice(0, 60) || "Cliente Petzora",
+        surname: sanitizeInput(payer?.surname).slice(0, 60) || "",
+        email: req.authUser!.email,
         phone: {
           area_code: "11",
-          number: payer?.phone || "999999999"
+          number: String(payer?.phone || "999999999").replace(/\D/g, "").slice(-9)
         }
       },
       back_urls: {
@@ -1216,10 +1600,8 @@ app.post("/api/mercadopago/preference", paymentRateLimiter, async (req, res) => 
         pending: `${baseUrl}?payment_status=pending`
       },
       auto_return: "approved",
-      external_reference: external_reference || `ref-${Date.now()}`
+      external_reference: String(external_reference || `ref-${Date.now()}`).slice(0, 120)
     };
-
-    console.log("Mercado Pago preference request body:", JSON.stringify(body, null, 2));
 
     const response = await fetch("https://api.mercadopago.com/checkout/preferences", {
       method: "POST",
@@ -1233,15 +1615,7 @@ app.post("/api/mercadopago/preference", paymentRateLimiter, async (req, res) => 
     if (!response.ok) {
       const errorText = await response.text();
       console.error("Mercado Pago Preference Error Response:", errorText);
-      if (response.status === 401 || errorText.includes("unauthorized") || errorText.includes("invalid_token") || errorText.includes("access_token")) {
-        console.warn("⚠️ Fallback to Mock Preference due to unauthorized/invalid access token");
-        return res.json({
-          id: `pref-mock-${Date.now()}`,
-          init_point: `${baseUrl}?payment_status=success`,
-          sandbox_init_point: `${baseUrl}?payment_status=success`
-        });
-      }
-      return res.status(response.status).json({ error: "Failed to create Mercado Pago preference", details: errorText });
+      return res.status(502).json({ error: "Falha ao criar a preferência de pagamento no Mercado Pago." });
     }
 
     const data = await response.json();
@@ -1249,62 +1623,50 @@ app.post("/api/mercadopago/preference", paymentRateLimiter, async (req, res) => 
     res.json(data);
   } catch (err: any) {
     console.error("Mercado Pago Preference server exception:", err);
-    res.status(500).json({ error: err.message || "Unknown error creating preference" });
+    res.status(502).json({ error: "Falha na comunicação com o Mercado Pago." });
   }
 });
 
 // API: Create real-time Pix Payment
-app.post("/api/mercadopago/pix", paymentRateLimiter, async (req, res) => {
+app.post("/api/mercadopago/pix", paymentRateLimiter, requireAuth, async (req: AuthedRequest, res) => {
   const accessToken = getMPAccessToken();
-  
-  const generateMockPix = () => {
-    console.warn("⚠️ MERCADOPAGO_ACCESS_TOKEN ausente, inválido ou não autorizado. Usando Pix Simulado.");
-    const mockPixId = `pix-${Math.floor(100000000 + Math.random() * 900000000)}`;
-    mockPaymentsCreated.set(mockPixId, Date.now());
-    return {
-      status: "pending",
-      id: mockPixId,
-      point_of_interaction: {
-        transaction_data: {
-          qr_code: "00020101021226870014br.gov.bcb.pix2565pix-qr.mercadopago.com/qr/v2/4df2292f-b4fc-4809-b1d5-bc44a53075c3520400005303986540539.905802BR5925PETZORA COMERCIO DE PETS6009SAO PAULO62070503***63047A4B",
-          qr_code_base64: "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEAAQMAAABg908DAAAABlBMVEUAAAD///+l2Z/dAAAAMklEQVRYw+3DwQkAAAgEMLz9p7EHFzC0mSgqCgAAAAAAAAAAAAAAAAAAAAAAAAAAAAD4GZcAAAGS0uFfAAAAAElFTkSuQmCC"
-        }
-      }
-    };
-  };
+  const priced = priceOrderOrFail(req, res);
+  if (!priced) return;
 
   if (!accessToken) {
-    return res.json(generateMockPix());
+    if (!ALLOW_MOCK_PAYMENTS) return missingGatewayResponse(res);
+
+    console.warn("⚠️ Pix simulado (ALLOW_MOCK_PAYMENTS). Permanece pendente até aprovação manual.");
+    const sandboxPixId = `pix-sandbox-${crypto.randomUUID()}`;
+    rememberPayment(sandboxPayments, sandboxPixId);
+    return res.json({
+      sandbox: true,
+      status: "pending",
+      id: sandboxPixId,
+      transaction_amount: priced.total,
+      point_of_interaction: {
+        transaction_data: {
+          qr_code: `SANDBOX-PIX-${sandboxPixId}`,
+          qr_code_base64: ""
+        }
+      }
+    });
   }
 
   try {
-    const { transaction_amount, description, payer, items, shippingAddress } = req.body;
-    
-    const cleanCpf = payer?.identification?.number?.replace(/\D/g, "") || "11122233344";
-
     const body = {
-      transaction_amount: Number(transaction_amount),
-      description: description || "Pagamento Petzora",
+      transaction_amount: priced.total,
+      description: `Pedido Petzora (${priced.items.length} item(ns))`,
       payment_method_id: "pix",
-      payer: {
-        email: payer?.email || "cliente@petzora.com.br",
-        first_name: payer?.first_name || "Cliente",
-        last_name: payer?.last_name || "Petzora",
-        identification: {
-          type: "CPF",
-          number: cleanCpf
-        }
-      }
+      payer: buildPayerPayload(req.body?.payer, req.authUser!.email)
     };
-
-    console.log("Mercado Pago Pix payment request body:", JSON.stringify(body, null, 2));
 
     const response = await fetch("https://api.mercadopago.com/v1/payments", {
       method: "POST",
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "Content-Type": "application/json",
-        "X-Idempotency-Key": `pix-${Date.now()}-${Math.floor(Math.random() * 100000)}`
+        "X-Idempotency-Key": crypto.randomUUID()
       },
       body: JSON.stringify(body)
     });
@@ -1312,155 +1674,153 @@ app.post("/api/mercadopago/pix", paymentRateLimiter, async (req, res) => {
     if (!response.ok) {
       const errorText = await response.text();
       console.error("Mercado Pago Pix Payment Error Response:", errorText);
-      if (response.status === 401 || errorText.includes("unauthorized") || errorText.includes("invalid_token") || errorText.includes("access_token")) {
-        return res.json(generateMockPix());
-      }
-      return res.status(response.status).json({ error: "Failed to create Pix payment", details: errorText });
+      return res.status(502).json({ error: "Falha ao gerar o Pix no Mercado Pago.", details: safeGatewayDetail(errorText) });
     }
 
     const data = await response.json();
     console.log("Pix payment created successfully:", data.id);
-    res.json(data);
+    res.json({ ...data, transaction_amount: priced.total });
   } catch (err: any) {
     console.error("Mercado Pago Pix server exception:", err);
-    res.status(500).json({ error: err.message || "Unknown error creating Pix payment" });
+    res.status(502).json({ error: "Falha na comunicação com o Mercado Pago." });
   }
 });
 
 // API: Process real-time Card Payment (Credit/Debit)
-app.post("/api/mercadopago/card", async (req, res) => {
-  const accessToken = getMPAccessToken();
-  const publicKey = getMPPublicKey();
-  
-  if (!accessToken) {
-    return res.status(500).json({ 
-      error: "MERCADOPAGO_ACCESS_TOKEN não configurada", 
-      details: "Por favor, adicione MERCADOPAGO_ACCESS_TOKEN no painel de configurações (Settings) do seu ambiente." 
-    });
-  }
-
-  if (!publicKey) {
-    return res.status(500).json({ 
-      error: "MERCADOPAGO_PUBLIC_KEY não configurada", 
-      details: "Por favor, adicione MERCADOPAGO_PUBLIC_KEY no painel de configurações (Settings) do seu ambiente." 
-    });
-  }
-
-  try {
-    const { transaction_amount, description, payer, card, items, shippingAddress } = req.body;
-    
-    const cardNumber = card?.number || "";
-    const cleanCardNumber = cardNumber.replace(/\s/g, "");
-    const lastFour = cleanCardNumber.slice(-4) || "1234";
-    const holder = card?.holder || "TITULAR DO CARTÃO";
-    const installments = card?.installments || "1";
-    const paymentMethod = card?.paymentMethod || "credit_card";
-
-    console.log("Processing card checkout with token:", accessToken.substring(0, 15) + "...");
-    console.log("Card holder:", holder, "Card last 4:", lastFour, "Installments:", installments);
-
-    // Simulate standard secure card processing delay
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-
-    const mockCardId = `card-${Math.floor(100000000 + Math.random() * 900000000)}`;
-    notifiedPayments.add(mockCardId);
-
-    // Trigger admin notification asynchronously
-    sendAdminNotification({
-      orderId: mockCardId,
-      items: items || [{ name: description || "Produto Petzora", quantity: 1, price: Number(transaction_amount) }],
-      total: Number(transaction_amount),
-      paymentMethod: paymentMethod,
-      buyer: {
-        name: `${payer?.first_name || "Cliente"} ${payer?.last_name || "Petzora"}`.trim(),
-        email: payer?.email || "cliente@petzora.com.br",
-        phone: payer?.phone || "Não informado",
-        cpf: payer?.identification?.number
-      },
-      shippingAddress: shippingAddress
-    }).catch(err => console.error("Error sending Card admin notification:", err));
-
-    res.json({
-      status: "approved",
-      id: mockCardId,
-      payment_method_id: cleanCardNumber.startsWith("5") ? "mastercard" : "visa",
-      payment_type_id: paymentMethod,
-      card: {
-        last_four_digits: lastFour,
-        cardholder: {
-          name: holder
-        }
-      },
-      installments: Number(installments)
-    });
-  } catch (err: any) {
-    console.error("Mercado Pago Card server exception:", err);
-    res.status(500).json({ error: err.message || "Unknown error creating card payment" });
-  }
+// The browser tokenizes the card with the Mercado Pago SDK and only the
+// resulting token reaches this server: no PAN, no CVV, no expiry.
+const cardPaymentZodSchema = z.object({
+  token: z.string().min(10).max(200),
+  payment_method_id: z.string().min(2).max(40),
+  issuer_id: z.union([z.string().max(40), z.number()]).optional(),
+  installments: z.number().int().min(1).max(12).default(1),
+  payment_type: z.enum(["credit_card", "debit_card"]).default("credit_card")
 });
 
-// API: Create real-time Boleto Payment
-app.post("/api/mercadopago/boleto", async (req, res) => {
+app.post("/api/mercadopago/card", paymentRateLimiter, requireAuth, async (req: AuthedRequest, res) => {
   const accessToken = getMPAccessToken();
-  
-  const generateMockBoleto = () => {
-    console.warn("⚠️ MERCADOPAGO_ACCESS_TOKEN ausente, inválido ou não autorizado. Usando Boleto Simulado.");
-    const mockBoletoId = `boleto-${Math.floor(100000000 + Math.random() * 900000000)}`;
-    mockPaymentsCreated.set(mockBoletoId, Date.now());
-    return {
-      status: "pending",
-      id: mockBoletoId,
-      transaction_details: {
-        barcode: {
-          content: "34191.79001 01043.513184 91020.150008 7 90020000035000"
-        },
-        external_resource_url: "https://www.mercadopago.com.br/payments/123456789/ticket?ticket_id=boleto"
-      },
-      barcode: "34191.79001 01043.513184 91020.150008 7 90020000035000",
-      ticket_url: "https://www.mercadopago.com.br/payments/123456789/ticket?ticket_id=boleto"
-    };
-  };
+
+  const parseResult = cardPaymentZodSchema.safeParse(req.body?.card);
+  if (!parseResult.success) {
+    return res.status(400).json({
+      error: "Dados do cartão inválidos. O cartão deve ser tokenizado pelo SDK do Mercado Pago antes do envio."
+    });
+  }
+
+  const priced = priceOrderOrFail(req, res);
+  if (!priced) return;
+
+  const card = parseResult.data;
 
   if (!accessToken) {
-    return res.json(generateMockBoleto());
+    return missingGatewayResponse(res);
   }
+
   try {
-    const { transaction_amount, description, payer, address, items } = req.body;
-    
-    const cleanCpf = payer?.identification?.number?.replace(/\D/g, "") || "11122233344";
-    const cleanZip = address?.zipCode?.replace(/\D/g, "") || "01311200";
-
     const body = {
-      transaction_amount: Number(transaction_amount),
-      description: description || "Boleto Petzora",
-      payment_method_id: "bolbradesco",
-      payer: {
-        email: payer?.email || "cliente@petzora.com.br",
-        first_name: payer?.first_name || "Cliente",
-        last_name: payer?.last_name || "Petzora",
-        identification: {
-          type: "CPF",
-          number: cleanCpf
-        },
-        address: {
-          zip_code: cleanZip,
-          street_name: address?.street || "Av. Paulista",
-          street_number: Number(address?.number || 1000),
-          neighborhood: address?.neighborhood || "Bela Vista",
-          city: address?.city || "São Paulo",
-          federated_state: address?.state || "SP"
-        }
-      }
+      transaction_amount: priced.total,
+      token: card.token,
+      description: `Pedido Petzora (${priced.items.length} item(ns))`,
+      installments: card.payment_type === "debit_card" ? 1 : card.installments,
+      payment_method_id: card.payment_method_id,
+      issuer_id: card.issuer_id !== undefined ? String(card.issuer_id) : undefined,
+      payer: buildPayerPayload(req.body?.payer, req.authUser!.email)
     };
-
-    console.log("Mercado Pago Boleto payment request body:", JSON.stringify(body, null, 2));
 
     const response = await fetch("https://api.mercadopago.com/v1/payments", {
       method: "POST",
       headers: {
         "Authorization": `Bearer ${accessToken}`,
         "Content-Type": "application/json",
-        "X-Idempotency-Key": `boleto-${Date.now()}-${Math.floor(Math.random() * 100000)}`
+        "X-Idempotency-Key": crypto.randomUUID()
+      },
+      body: JSON.stringify(body)
+    });
+
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      console.error("Mercado Pago Card Payment Error:", JSON.stringify(data));
+      return res.status(502).json({
+        error: "Não foi possível processar o pagamento com cartão.",
+        details: safeGatewayDetail(JSON.stringify(data))
+      });
+    }
+
+    // The status is whatever the gateway decided; it is never assumed here.
+    console.log(`Card payment ${data.id} status: ${data.status}`);
+
+    if (data.status === "approved") {
+      rememberPayment(approvedPayments, data.id);
+      notifyApprovedPayment(String(data.id), data, priced);
+    }
+
+    res.json({
+      status: data.status,
+      status_detail: data.status_detail,
+      id: data.id,
+      payment_method_id: data.payment_method_id,
+      payment_type_id: data.payment_type_id,
+      installments: data.installments,
+      transaction_amount: priced.total,
+      card: {
+        last_four_digits: data.card?.last_four_digits,
+        cardholder: { name: data.card?.cardholder?.name }
+      }
+    });
+  } catch (err: any) {
+    console.error("Mercado Pago Card server exception:", err);
+    res.status(502).json({ error: "Falha na comunicação com o Mercado Pago." });
+  }
+});
+
+// API: Create real-time Boleto Payment
+app.post("/api/mercadopago/boleto", paymentRateLimiter, requireAuth, async (req: AuthedRequest, res) => {
+  const accessToken = getMPAccessToken();
+  const priced = priceOrderOrFail(req, res);
+  if (!priced) return;
+
+  if (!accessToken) {
+    if (!ALLOW_MOCK_PAYMENTS) return missingGatewayResponse(res);
+
+    console.warn("⚠️ Boleto simulado (ALLOW_MOCK_PAYMENTS). Permanece pendente até aprovação manual.");
+    const sandboxBoletoId = `boleto-sandbox-${crypto.randomUUID()}`;
+    rememberPayment(sandboxPayments, sandboxBoletoId);
+    return res.json({
+      sandbox: true,
+      status: "pending",
+      id: sandboxBoletoId,
+      transaction_amount: priced.total,
+      barcode: `SANDBOX-${sandboxBoletoId}`,
+      ticket_url: ""
+    });
+  }
+
+  try {
+    const { payer, address } = req.body;
+    const body = {
+      transaction_amount: priced.total,
+      description: `Pedido Petzora (${priced.items.length} item(ns))`,
+      payment_method_id: "bolbradesco",
+      payer: {
+        ...buildPayerPayload(payer, req.authUser!.email),
+        address: {
+          zip_code: String(address?.zipCode || "").replace(/\D/g, "") || "01311200",
+          street_name: sanitizeInput(address?.street).slice(0, 120) || "Av. Paulista",
+          street_number: Number(String(address?.number || "1000").replace(/\D/g, "")) || 1000,
+          neighborhood: sanitizeInput(address?.neighborhood).slice(0, 120) || "Bela Vista",
+          city: sanitizeInput(address?.city).slice(0, 120) || "São Paulo",
+          federated_state: sanitizeInput(address?.state).slice(0, 40) || "SP"
+        }
+      }
+    };
+
+    const response = await fetch("https://api.mercadopago.com/v1/payments", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+        "X-Idempotency-Key": crypto.randomUUID()
       },
       body: JSON.stringify(body)
     });
@@ -1468,105 +1828,105 @@ app.post("/api/mercadopago/boleto", async (req, res) => {
     if (!response.ok) {
       const errorText = await response.text();
       console.error("Mercado Pago Boleto Payment Error Response:", errorText);
-      if (response.status === 401 || errorText.includes("unauthorized") || errorText.includes("invalid_token") || errorText.includes("access_token")) {
-        return res.json(generateMockBoleto());
-      }
-      return res.status(response.status).json({ error: "Failed to create Boleto payment", details: errorText });
+      return res.status(502).json({ error: "Falha ao gerar o boleto no Mercado Pago.", details: safeGatewayDetail(errorText) });
     }
 
     const data = await response.json();
     console.log("Boleto payment created successfully:", data.id);
-    res.json(data);
+    res.json({ ...data, transaction_amount: priced.total });
   } catch (err: any) {
     console.error("Mercado Pago Boleto server exception:", err);
-    res.status(500).json({ error: err.message || "Unknown error creating Boleto payment" });
+    res.status(502).json({ error: "Falha na comunicação com o Mercado Pago." });
   }
 });
 
+// Keeps gateway error text out of the browser while preserving a short hint in
+// the server logs. Only the field names reported by Mercado Pago are forwarded.
+function safeGatewayDetail(errorText: string): string | undefined {
+  try {
+    const parsed = JSON.parse(errorText);
+    const cause = Array.isArray(parsed?.cause) ? parsed.cause[0] : undefined;
+    const description = cause?.description || parsed?.message;
+    if (typeof description === "string") return description.slice(0, 200);
+  } catch {
+    /* not JSON */
+  }
+  return undefined;
+}
+
+// Sends the admin notification for an approved payment exactly once.
+function notifyApprovedPayment(paymentId: string, gatewayData: any, priced?: PricedOrder) {
+  if (notifiedPayments.has(paymentId)) return;
+  rememberPayment(notifiedPayments, paymentId);
+
+  const orders = loadOrdersFromServer();
+  const order = orders.find(o => o.paymentDetails?.paymentId === paymentId);
+
+  const items = priced
+    ? priced.items.map(item => ({ name: item.name, quantity: item.quantity, price: item.unitPrice }))
+    : (order?.items || [{ name: gatewayData?.description || "Produto Petzora", quantity: 1, price: Number(gatewayData?.transaction_amount) || 0 }])
+        .map((it: any) => ({
+          name: it.title || it.name || "Produto Petzora",
+          quantity: Number(it.quantity) || 1,
+          price: Number(it.unit_price) || Number(it.price) || Number(gatewayData?.transaction_amount) || 0
+        }));
+
+  sendAdminNotification({
+    orderId: order ? order.id : paymentId,
+    items,
+    total: priced?.total ?? Number(gatewayData?.transaction_amount) ?? 0,
+    paymentMethod: gatewayData?.payment_method_id || "payment",
+    buyer: {
+      name: order?.buyerName || `${gatewayData?.payer?.first_name || ""} ${gatewayData?.payer?.last_name || ""}`.trim() || "Cliente Petzora",
+      email: order?.userEmail || gatewayData?.payer?.email || "cliente@petzora.com.br",
+      phone: order?.buyerPhone || gatewayData?.payer?.phone?.number || "Não informado",
+      cpf: order?.buyerCpf || gatewayData?.payer?.identification?.number
+    },
+    shippingAddress: order?.address
+  }).catch(err => console.error("Error sending admin notification:", err));
+}
+
 // API: Get Payment Status from Mercado Pago
-app.get("/api/mercadopago/payment-status/:id", async (req, res) => {
-  const paymentId = req.params.id;
+app.get("/api/mercadopago/payment-status/:id", paymentRateLimiter, requireAuth, async (req: AuthedRequest, res) => {
+  const paymentId = String(req.params.id);
 
-  // If the payment is already in our approved set (e.g. approved by webhook), return approved immediately
-  if (paymentId && approvedPayments.has(String(paymentId))) {
+  // A payment already tied to an order may only be polled by its owner.
+  const relatedOrder = loadOrdersFromServer().find(o => o.paymentDetails?.paymentId === paymentId);
+  if (relatedOrder?.userEmail && relatedOrder.userEmail.toLowerCase().trim() !== req.authUser!.email && req.authUser!.role !== "admin") {
+    return res.status(403).json({ error: "Pagamento pertence a outro cliente." });
+  }
+
+  if (approvedPayments.has(paymentId)) {
     updateOrderStatusByPaymentId(paymentId, "processing");
     return res.json({ status: "approved", id: paymentId });
   }
 
-  // Handle mock card payments immediately
-  if (paymentId && paymentId.startsWith("card-")) {
-    approvedPayments.add(String(paymentId));
-    updateOrderStatusByPaymentId(paymentId, "processing");
-    return res.json({ status: "approved", id: paymentId });
-  }
-
-  // Handle mock pix and boleto payments - they should stay pending unless explicitly approved via webhook or custom trigger
-  if (paymentId && (paymentId.startsWith("pix-") || paymentId.startsWith("boleto-") || mockPaymentsCreated.has(String(paymentId)))) {
-    return res.json({ status: "pending", id: paymentId });
+  // Simulated payments stay pending: nothing here may approve a charge.
+  if (sandboxPayments.has(paymentId)) {
+    return res.json({ status: "pending", id: paymentId, sandbox: true });
   }
 
   const accessToken = getMPAccessToken();
   if (!accessToken) {
-    console.log(`Polling status for payment ${paymentId}: No token configured, keeping pending.`);
     return res.json({ status: "pending", id: paymentId });
   }
 
   try {
-    const response = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
-      headers: {
-        "Authorization": `Bearer ${accessToken}`
-      }
+    const response = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+      headers: { "Authorization": `Bearer ${accessToken}` }
     });
 
     if (!response.ok) {
-      console.warn(`Mercado Pago API returned status ${response.status} for payment ${paymentId}. Keeping status pending for safety.`);
+      console.warn(`Mercado Pago API returned ${response.status} for payment ${paymentId}. Keeping status pending.`);
       return res.json({ status: "pending", id: paymentId });
     }
 
     const data = await response.json();
-    console.log(`Polling status for ${paymentId}: ${data.status}`);
 
     if (data.status === "approved") {
-      approvedPayments.add(String(paymentId));
+      rememberPayment(approvedPayments, paymentId);
       updateOrderStatusByPaymentId(paymentId, "processing");
-
-      if (!notifiedPayments.has(String(paymentId))) {
-        notifiedPayments.add(String(paymentId));
-
-        // Try to find the actual placed order on the server to notify with real details
-        const orders = loadOrdersFromServer();
-        const order = orders.find(o => o.paymentDetails?.paymentId === String(paymentId));
-
-        const items = data.additional_info?.items || (order ? order.items : [
-          { name: data.description || "Produto Petzora", quantity: 1, price: data.transaction_amount }
-        ]);
-
-        sendAdminNotification({
-          orderId: order ? order.id : String(paymentId),
-          items: items.map((it: any) => ({
-            name: it.title || it.name || "Produto Petzora",
-            quantity: Number(it.quantity) || 1,
-            price: Number(it.unit_price) || Number(it.price) || data.transaction_amount
-          })),
-          total: data.transaction_amount,
-          paymentMethod: data.payment_method_id || "payment",
-          buyer: {
-            name: order?.buyerName || `${data.payer?.first_name || ""} ${data.payer?.last_name || "Cliente Petzora"}`.trim() || data.payer?.email || "cliente@petzora.com.br",
-            email: order?.userEmail || data.payer?.email || "cliente@petzora.com.br",
-            phone: order?.buyerPhone || data.payer?.phone?.number || "Não informado",
-            cpf: order?.buyerCpf || data.payer?.identification?.number
-          },
-          shippingAddress: order?.address || (data.additional_info?.shipments?.receiver_address ? {
-            street: data.additional_info.shipments.receiver_address.street_name || "Rua",
-            number: String(data.additional_info.shipments.receiver_address.street_number || "S/N"),
-            complement: "",
-            neighborhood: "",
-            city: "",
-            state: "",
-            zipCode: data.additional_info.shipments.receiver_address.zip_code || ""
-          } : undefined)
-        }).catch(err => console.error("Error sending notification from polling status:", err));
-      }
+      notifyApprovedPayment(paymentId, data);
     }
 
     res.json({ status: data.status, id: data.id });
@@ -1576,15 +1936,56 @@ app.get("/api/mercadopago/payment-status/:id", async (req, res) => {
   }
 });
 
+// Validates the x-signature header Mercado Pago sends with every webhook.
+// Without it anyone could POST fabricated payment notifications to this route.
+function verifyWebhookSignature(req: express.Request, dataId: string): boolean {
+  const secret = process.env.MERCADOPAGO_WEBHOOK_SECRET;
+  if (!secret) {
+    if (IS_PRODUCTION) {
+      console.error("[SECURITY] MERCADOPAGO_WEBHOOK_SECRET não configurado: webhook recusado em produção.");
+      return false;
+    }
+    console.warn("⚠️ MERCADOPAGO_WEBHOOK_SECRET não configurado. Assinatura não verificada (apenas desenvolvimento).");
+    return true;
+  }
+
+  const signatureHeader = String(req.headers["x-signature"] || "");
+  const requestId = String(req.headers["x-request-id"] || "");
+  const parts = Object.fromEntries(
+    signatureHeader.split(",").map(part => {
+      const [key, ...rest] = part.split("=");
+      return [key?.trim(), rest.join("=").trim()];
+    })
+  );
+
+  const ts = parts["ts"];
+  const v1 = parts["v1"];
+  if (!ts || !v1) return false;
+
+  // Reject stale signatures to blunt replay attempts (5 minute window).
+  const tsMillis = Number(ts) * (String(ts).length > 10 ? 1 : 1000);
+  if (Number.isFinite(tsMillis) && Math.abs(Date.now() - tsMillis) > 5 * 60 * 1000) {
+    console.warn("[SECURITY] Webhook recusado: timestamp fora da janela permitida.");
+    return false;
+  }
+
+  const manifest = `id:${dataId.toLowerCase()};request-id:${requestId};ts:${ts};`;
+  const expected = crypto.createHmac("sha256", secret).update(manifest).digest("hex");
+  return safeCompare(v1, expected);
+}
+
 // API: Mercado Pago Webhook integration for automated status updates
 app.post("/api/mercadopago/webhook", async (req, res) => {
-  console.log("MERCADO PAGO WEBHOOK RECEIVED:", JSON.stringify(req.body));
-  
-  const topic = req.query.topic || req.body.type || (req.body.action ? "payment" : "");
-  const paymentId = req.query.id || req.body.data?.id || req.body.id;
+  const topic = req.query.topic || req.body?.type || (req.body?.action ? "payment" : "");
+  const paymentId = String(req.query.id || req.body?.data?.id || req.body?.id || "");
 
   if (!paymentId) {
     return res.status(200).send("OK - No paymentId");
+  }
+
+  if (!verifyWebhookSignature(req, paymentId)) {
+    console.warn(`[SECURITY AUDIT] Webhook com assinatura inválida recusado para o pagamento ${paymentId}.`);
+    return res.status(401).send("Invalid signature");
   }
 
   const accessToken = getMPAccessToken();
@@ -1593,78 +1994,44 @@ app.post("/api/mercadopago/webhook", async (req, res) => {
     return res.status(200).send("OK - No Token");
   }
 
-  if (topic === "payment" || (req.body.action && req.body.action.startsWith("payment."))) {
+  if (topic === "payment" || (req.body?.action && String(req.body.action).startsWith("payment."))) {
     try {
-      const response = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
-          headers: {
-            "Authorization": `Bearer ${accessToken}`
-          }
-        });
+      const response = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(paymentId)}`, {
+        headers: { "Authorization": `Bearer ${accessToken}` }
+      });
 
-        if (response.ok) {
-          const data = await response.json();
-          console.log(`Webhook: Payment ${paymentId} status is ${data.status}`);
+      if (response.ok) {
+        const data = await response.json();
+        console.log(`Webhook: Payment ${paymentId} status is ${data.status}`);
 
-          if (data.status === "approved") {
-            approvedPayments.add(String(paymentId));
-            updateOrderStatusByPaymentId(paymentId, "processing");
-
-            if (!notifiedPayments.has(String(paymentId))) {
-              notifiedPayments.add(String(paymentId));
-
-              // Try to find the actual placed order on the server to notify with real details
-              const orders = loadOrdersFromServer();
-              const order = orders.find(o => o.paymentDetails?.paymentId === String(paymentId));
-
-              const items = data.additional_info?.items || (order ? order.items : [
-                { name: data.description || "Produto Petzora", quantity: 1, price: data.transaction_amount }
-              ]);
-
-              await sendAdminNotification({
-                orderId: order ? order.id : String(paymentId),
-                items: items.map((it: any) => ({
-                  name: it.title || it.name || "Produto Petzora",
-                  quantity: Number(it.quantity) || 1,
-                  price: Number(it.unit_price) || Number(it.price) || data.transaction_amount
-                })),
-                total: data.transaction_amount,
-                paymentMethod: data.payment_method_id || "payment",
-                buyer: {
-                  name: order?.buyerName || `${data.payer?.first_name || ""} ${data.payer?.last_name || "Cliente Petzora"}`.trim() || data.payer?.email || "cliente@petzora.com.br",
-                  email: order?.userEmail || data.payer?.email || "cliente@petzora.com.br",
-                  phone: order?.buyerPhone || data.payer?.phone?.number || "Não informado",
-                  cpf: order?.buyerCpf || data.payer?.identification?.number
-                },
-                shippingAddress: order?.address || (data.additional_info?.shipments?.receiver_address ? {
-                  street: data.additional_info.shipments.receiver_address.street_name || "Rua",
-                  number: String(data.additional_info.shipments.receiver_address.street_number || "S/N"),
-                  complement: "",
-                  neighborhood: "",
-                  city: "",
-                  state: "",
-                  zipCode: data.additional_info.shipments.receiver_address.zip_code || ""
-                } : undefined)
-              });
-              console.log(`Webhook: Sent admin notification email for approved payment ${paymentId}`);
-            }
-          }
-        } else {
-          console.error(`Webhook error fetching payment ${paymentId}:`, await response.text());
+        if (data.status === "approved") {
+          rememberPayment(approvedPayments, paymentId);
+          updateOrderStatusByPaymentId(paymentId, "processing");
+          notifyApprovedPayment(paymentId, data);
         }
-      } catch (err) {
-        console.error("Webhook processing exception:", err);
+      } else {
+        console.error(`Webhook error fetching payment ${paymentId}:`, await response.text());
       }
+    } catch (err) {
+      console.error("Webhook processing exception:", err);
+    }
   }
 
   res.sendStatus(200);
 });
+
 
 // Start application
 async function startServer() {
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        // Defence in depth: the dev server must never hand out the data stores
+        // or the environment file, even through /@fs/ paths.
+        fs: { deny: [".data/**", ".env", ".env.*", "users.json", "orders.json", "products.json"] }
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);

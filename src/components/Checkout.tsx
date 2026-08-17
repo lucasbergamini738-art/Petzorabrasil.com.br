@@ -103,6 +103,81 @@ export default function Checkout({
   // Final Order details storage
   const [placedOrder, setPlacedOrder] = useState<Order | null>(null);
 
+  // Mercado Pago browser SDK: the card is tokenized here so that the card
+  // number and the CVV never touch the Petzora servers (PCI-DSS scope).
+  const [mercadoPago, setMercadoPago] = useState<any>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadSdk = async () => {
+      try {
+        const configRes = await fetch('/api/mercadopago/config');
+        if (!configRes.ok) return;
+        const { publicKey } = await configRes.json();
+        if (!publicKey || cancelled) return;
+
+        if (!(window as any).MercadoPago) {
+          await new Promise<void>((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = 'https://sdk.mercadopago.com/js/v2';
+            script.async = true;
+            script.onload = () => resolve();
+            script.onerror = () => reject(new Error('Falha ao carregar o SDK do Mercado Pago.'));
+            document.head.appendChild(script);
+          });
+        }
+        if (cancelled) return;
+
+        setMercadoPago(new (window as any).MercadoPago(publicKey, { locale: 'pt-BR' }));
+      } catch (err) {
+        console.warn('SDK do Mercado Pago indisponível:', err);
+      }
+    };
+
+    loadSdk();
+    return () => { cancelled = true; };
+  }, []);
+
+  // Turns the typed card into a single-use token plus its payment method id.
+  const tokenizeCard = async () => {
+    if (!mercadoPago) {
+      throw new Error('Pagamento com cartão indisponível no momento. Utilize PIX ou boleto, ou tente novamente em instantes.');
+    }
+
+    const cleanNumber = cardData.number.replace(/\D/g, '');
+    const [rawMonth = '', rawYear = ''] = cardData.expiry.split('/').map((part) => part.trim());
+    const expirationYear = rawYear.length === 2 ? `20${rawYear}` : rawYear;
+
+    const methods = await mercadoPago.getPaymentMethods({ bin: cleanNumber.slice(0, 8) });
+    const method = methods?.results?.[0];
+    if (!method) {
+      throw new Error('Não reconhecemos a bandeira deste cartão. Confira o número digitado.');
+    }
+
+    const token = await mercadoPago.createCardToken({
+      cardNumber: cleanNumber,
+      cardholderName: cardData.holder,
+      cardExpirationMonth: rawMonth,
+      cardExpirationYear: expirationYear,
+      securityCode: cardData.cvv,
+      identificationType: 'CPF',
+      identificationNumber: personalData.cpf.replace(/\D/g, '')
+    });
+
+    if (!token?.id) {
+      throw new Error('Não foi possível validar os dados do cartão. Confira as informações e tente novamente.');
+    }
+
+    return {
+      token: token.id,
+      payment_method_id: method.id,
+      issuer_id: method.issuer?.id,
+      installments: Number(cardData.installments) || 1,
+      payment_type: paymentMethod === 'debit_card' ? 'debit_card' : 'credit_card'
+    };
+  };
+
   // Polling for PIX payment approval inside Checkout to provide real-time confirmation
   useEffect(() => {
     const paymentId = placedOrder?.paymentDetails?.paymentId;
@@ -237,10 +312,11 @@ export default function Checkout({
       isDefault: true
     };
 
+    // Only identifiers and quantities are sent: the server prices the order
+    // from its own catalog, so the amount cannot be tampered with here.
     const cartItemsPayload = cart.map(item => ({
-      name: item.product.name,
-      quantity: item.quantity,
-      price: item.product.price
+      productId: item.product.id,
+      quantity: item.quantity
     }));
 
     const shippingAddressPayload = {
@@ -259,6 +335,7 @@ export default function Checkout({
     let boletoBarcode = '';
     let boletoUrl = '';
     let mercadoPagoPaymentId = '';
+    let cardApproved = false;
 
     try {
       if (paymentMethod === 'pix') {
@@ -266,8 +343,6 @@ export default function Checkout({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            transaction_amount: total,
-            description: `Pedido Petzora #${Math.floor(100000 + Math.random() * 900000)}`,
             payer: {
               email: personalData.email || 'contato@petzora.com.br',
               first_name: personalData.firstName || 'Cliente',
@@ -298,12 +373,13 @@ export default function Checkout({
           throw new Error(formatMercadoPagoError(errData, 'Falha ao processar pagamento via PIX no Mercado Pago.'));
         }
       } else if (paymentMethod === 'credit_card' || paymentMethod === 'debit_card') {
+        // The raw card data is exchanged for a single-use token in the browser.
+        const cardToken = await tokenizeCard();
+
         const response = await fetch('/api/mercadopago/card', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            transaction_amount: total,
-            description: `Pedido Petzora #${Math.floor(100000 + Math.random() * 900000)}`,
             payer: {
               email: personalData.email || 'contato@petzora.com.br',
               first_name: personalData.firstName || 'Cliente',
@@ -314,14 +390,7 @@ export default function Checkout({
                 number: personalData.cpf.replace(/\D/g, '')
               }
             },
-            card: {
-              number: cardData.number,
-              holder: cardData.holder,
-              expiry: cardData.expiry,
-              cvv: cardData.cvv,
-              installments: cardData.installments,
-              paymentMethod
-            },
+            card: cardToken,
             items: cartItemsPayload,
             shippingAddress: shippingAddressPayload
           })
@@ -331,7 +400,19 @@ export default function Checkout({
           const data = await response.json();
           cardResponseData = data;
           mercadoPagoPaymentId = data.id ? String(data.id) : '';
-          onShowNotification(`Pagamento via Cartão de ${paymentMethod === 'credit_card' ? 'Crédito' : 'Débito'} aprovado com sucesso!`, 'success');
+
+          if (data.status === 'approved') {
+            cardApproved = true;
+            onShowNotification(`Pagamento via Cartão de ${paymentMethod === 'credit_card' ? 'Crédito' : 'Débito'} aprovado com sucesso!`, 'success');
+          } else if (data.status === 'in_process' || data.status === 'pending') {
+            onShowNotification('Pagamento em análise pelo emissor do cartão. Avisaremos assim que for aprovado.', 'info');
+          } else {
+            throw new Error(
+              data.status_detail === 'cc_rejected_insufficient_amount'
+                ? 'Pagamento recusado: saldo ou limite insuficiente.'
+                : 'Pagamento recusado pelo emissor do cartão. Tente outro cartão ou outra forma de pagamento.'
+            );
+          }
         } else {
           const errData = await response.json().catch(() => ({}));
           throw new Error(formatMercadoPagoError(errData, 'Falha ao processar pagamento via cartão no Mercado Pago.'));
@@ -341,8 +422,6 @@ export default function Checkout({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            transaction_amount: total,
-            description: `Pedido Petzora #${Math.floor(100000 + Math.random() * 900000)}`,
             payer: {
               email: personalData.email || 'contato@petzora.com.br',
               first_name: personalData.firstName || 'Cliente',
@@ -404,13 +483,15 @@ export default function Checkout({
       discount,
       total,
       paymentMethod,
-      status: (paymentMethod === 'pix' || paymentMethod === 'boleto') ? 'pending' : 'processing',
+      // The definitive status comes from the server, which only marks an order
+      // as paid after Mercado Pago confirms the payment.
+      status: cardApproved ? 'processing' : 'pending',
       address: generatedAddress,
       paymentDetails: {
         pixCode: paymentMethod === 'pix' ? pixCode : undefined,
         pixQrCodeBase64: paymentMethod === 'pix' ? pixQrCodeBase64 : undefined,
         cardHolder: (paymentMethod === 'credit_card' || paymentMethod === 'debit_card') ? cardData.holder : undefined,
-        cardLastFour: (paymentMethod === 'credit_card' || paymentMethod === 'debit_card') ? cardData.number.replace(/\s/g, '').slice(-4) : undefined,
+        cardLastFour: (paymentMethod === 'credit_card' || paymentMethod === 'debit_card') ? cardResponseData?.card?.last_four_digits : undefined,
         installments: paymentMethod === 'credit_card' ? Number(cardData.installments) : undefined,
         boletoBarcode: paymentMethod === 'boleto' ? boletoBarcode : undefined,
         boletoUrl: paymentMethod === 'boleto' ? boletoUrl : undefined,

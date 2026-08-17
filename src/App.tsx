@@ -87,33 +87,14 @@ const footerVariants: Variants = {
 
 export default function App() {
   
-  // 1. Dynamic Catalog and Orders State
+  // 1. Dynamic Catalog and Orders State.
+  // The cached copy only avoids an empty first paint: the catalog (and above all
+  // the prices) is owned by the server and refreshed from /api/products below.
   const [products, setProducts] = useState<Product[]>(() => {
     const saved = localStorage.getItem('petzora_products');
     if (saved) {
       try {
-        const parsed = JSON.parse(saved) as Product[];
-        const mapped = parsed.map((p) => {
-          const initial = INITIAL_PRODUCTS.find((ip) => ip.id === p.id);
-          if (initial) {
-            return {
-              ...p,
-              name: initial.name,
-              price: initial.price,
-              originalPrice: initial.originalPrice,
-              images: initial.images,
-              description: initial.description,
-              benefits: initial.benefits,
-              specifications: initial.specifications,
-            };
-          }
-          return p;
-        });
-
-        // Append any new products that are in INITIAL_PRODUCTS but missing from parsed (localStorage)
-        const parsedIds = new Set(parsed.map((p) => p.id));
-        const missing = INITIAL_PRODUCTS.filter((ip) => !parsedIds.has(ip.id));
-        return [...mapped, ...missing];
+        return JSON.parse(saved) as Product[];
       } catch (e) {
         return INITIAL_PRODUCTS;
       }
@@ -243,6 +224,27 @@ export default function App() {
       localStorage.removeItem('petzora_user');
     }
   }, [activeUser]);
+
+  // Load the authoritative catalog from the server.
+  useEffect(() => {
+    let cancelled = false;
+
+    const fetchProducts = async () => {
+      try {
+        const res = await fetch('/api/products');
+        if (!res.ok || cancelled) return;
+        const serverProducts = await res.json();
+        if (Array.isArray(serverProducts) && serverProducts.length > 0) {
+          setProducts(serverProducts);
+        }
+      } catch (err) {
+        console.warn('Não foi possível carregar o catálogo do servidor, usando cache local:', err);
+      }
+    };
+
+    fetchProducts();
+    return () => { cancelled = true; };
+  }, []);
 
   // Validate the cached user against the server session on startup. If the
   // session cookie is gone or expired the local copy is discarded.
@@ -387,17 +389,63 @@ export default function App() {
     return () => clearInterval(interval);
   }, [orders]);
 
-  // Add / edit / delete catalog handlers (Admin Panel triggers)
-  const handleAddProduct = (newProd: Product) => {
-    setProducts(prev => [newProd, ...prev]);
+  // Add / edit / delete catalog handlers (Admin Panel triggers).
+  // Every change goes through the server, which is the price authority; the
+  // local state is only updated once the server accepted the change.
+  const handleAddProduct = async (newProd: Product) => {
+    try {
+      const res = await fetch('/api/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newProd)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        triggerNotification(data.error || 'Não foi possível cadastrar o produto.', 'info');
+        return;
+      }
+      setProducts(prev => [data.product, ...prev]);
+      triggerNotification('Produto cadastrado com sucesso!', 'success');
+    } catch (err) {
+      console.error('Erro ao cadastrar produto:', err);
+      triggerNotification('Erro de conexão ao cadastrar o produto.', 'info');
+    }
   };
 
-  const handleUpdateProduct = (updatedProd: Product) => {
-    setProducts(prev => prev.map(p => p.id === updatedProd.id ? updatedProd : p));
+  const handleUpdateProduct = async (updatedProd: Product) => {
+    try {
+      const res = await fetch(`/api/products/${encodeURIComponent(updatedProd.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updatedProd)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        triggerNotification(data.error || 'Não foi possível salvar o produto.', 'info');
+        return;
+      }
+      setProducts(prev => prev.map(p => p.id === data.product.id ? data.product : p));
+      triggerNotification('Produto atualizado com sucesso!', 'success');
+    } catch (err) {
+      console.error('Erro ao atualizar produto:', err);
+      triggerNotification('Erro de conexão ao salvar o produto.', 'info');
+    }
   };
 
-  const handleDeleteProduct = (productId: string) => {
-    setProducts(prev => prev.filter(p => p.id !== productId));
+  const handleDeleteProduct = async (productId: string) => {
+    try {
+      const res = await fetch(`/api/products/${encodeURIComponent(productId)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        triggerNotification(data.error || 'Não foi possível remover o produto.', 'info');
+        return;
+      }
+      setProducts(prev => prev.filter(p => p.id !== productId));
+      triggerNotification('Produto removido do catálogo.', 'info');
+    } catch (err) {
+      console.error('Erro ao remover produto:', err);
+      triggerNotification('Erro de conexão ao remover o produto.', 'info');
+    }
   };
 
   // Order status management
