@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local data stores: contain password hashes and customer PII
+users.json
+orders.json

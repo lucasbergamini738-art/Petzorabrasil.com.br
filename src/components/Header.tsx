@@ -49,7 +49,8 @@ export default function Header({
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
   const searchRef = useRef<HTMLDivElement>(null);
 
-  const isAdmin = !!(activeUser && activeUser.email?.toLowerCase().trim() === 'lucasbergaminipedrovalinhos@gmail.com');
+  // Display gate only: the admin routes are authorized server-side by the session.
+  const isAdmin = activeUser?.role === 'admin';
 
   // Close search dropdown if click is outside
   useEffect(() => {
