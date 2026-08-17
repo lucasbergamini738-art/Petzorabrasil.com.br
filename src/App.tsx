@@ -134,13 +134,10 @@ export default function App() {
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
+        // The cached copy is never trusted for privileges: it starts as a plain
+        // customer and /api/me replaces it with the server side record.
         if (parsed && parsed.email) {
-          const emailLower = parsed.email.toLowerCase().trim();
-          if (emailLower === 'lucasbergaminipedrovalinhos@gmail.com') {
-            parsed.role = 'admin';
-          } else {
-            parsed.role = 'customer';
-          }
+          parsed.role = 'customer';
         }
         return parsed;
       } catch (e) {
@@ -239,14 +236,40 @@ export default function App() {
 
   useEffect(() => {
     if (activeUser) {
+      // Cached for a faster first paint only. Authorization is carried by the
+      // httpOnly session cookie issued by the server and is re-checked in /api/me.
       localStorage.setItem('petzora_user', JSON.stringify(activeUser));
-      // Sync email cookie for backend authorization checks
-      document.cookie = `user_email=${encodeURIComponent(activeUser.email)}; path=/; max-age=31536000; SameSite=Lax`;
     } else {
       localStorage.removeItem('petzora_user');
-      document.cookie = `user_email=; path=/; max-age=0; SameSite=Lax`;
     }
   }, [activeUser]);
+
+  // Validate the cached user against the server session on startup. If the
+  // session cookie is gone or expired the local copy is discarded.
+  useEffect(() => {
+    let cancelled = false;
+
+    const restoreSession = async () => {
+      try {
+        const res = await fetch('/api/me');
+        if (cancelled) return;
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.user) {
+            setActiveUser(prev => ({ ...(prev || {}), ...data.user }));
+            setWishlist(data.user.wishlist || []);
+          }
+        } else if (res.status === 401) {
+          setActiveUser(null);
+        }
+      } catch (err) {
+        console.warn('Não foi possível validar a sessão com o servidor:', err);
+      }
+    };
+
+    restoreSession();
+    return () => { cancelled = true; };
+  }, []);
 
   // Sync orders with backend when user logs in/updates + Poll every 10 seconds for real-time logistics/payment updates
   useEffect(() => {
@@ -257,7 +280,7 @@ export default function App() {
 
     const fetchOrders = async () => {
       try {
-        const res = await fetch(`/api/orders?email=${encodeURIComponent(activeUser.email)}`);
+        const res = await fetch('/api/orders');
         const contentType = res.headers.get("content-type");
         if (res.ok && contentType && contentType.includes("application/json")) {
           const serverOrders = await res.json();
@@ -287,15 +310,15 @@ export default function App() {
 
   // Sync admin orders with backend when admin is on the admin dashboard + Poll every 10 seconds
   useEffect(() => {
-    const isAdmin = activeUser?.email?.toLowerCase().trim() === 'lucasbergaminipedrovalinhos@gmail.com';
-    if (!isAdmin || activeView !== 'admin') {
+    // Cosmetic gate only: the server authorizes this route through the session.
+    if (activeUser?.role !== 'admin' || activeView !== 'admin') {
       setAdminOrders([]);
       return;
     }
 
     const fetchAdminOrders = async () => {
       try {
-        const res = await fetch(`/api/admin/orders?email=${encodeURIComponent(activeUser.email)}`);
+        const res = await fetch('/api/admin/orders');
         const contentType = res.headers.get("content-type");
         if (res.ok && contentType && contentType.includes("application/json")) {
           const serverOrders = await res.json();
@@ -312,7 +335,7 @@ export default function App() {
 
     const interval = setInterval(fetchAdminOrders, 10000);
     return () => clearInterval(interval);
-  }, [activeUser?.email, activeView]);
+  }, [activeUser?.email, activeUser?.role, activeView]);
 
   // Toast notifier helper
   const triggerNotification = (msg: string, type: 'success' | 'info' = 'success') => {
@@ -614,13 +637,8 @@ export default function App() {
     const finalFirstName = user.firstName || 'Cliente';
     const finalLastName = user.lastName || '';
     
-    let userRole: 'admin' | 'customer' = 'customer';
-    if (user.email) {
-      const emailLower = user.email.toLowerCase().trim();
-      if (emailLower === 'lucasbergaminipedrovalinhos@gmail.com') {
-        userRole = 'admin';
-      }
-    }
+    // The role comes from the authenticated server response, never from the e-mail.
+    const userRole: 'admin' | 'customer' = user.role === 'admin' ? 'admin' : 'customer';
 
     const loggedUser: User = {
       ...user,
@@ -742,7 +760,14 @@ export default function App() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    // Drop the server session first so the httpOnly cookie stops authorizing requests.
+    try {
+      await fetch('/api/logout', { method: 'POST' });
+    } catch (err) {
+      console.warn('Não foi possível encerrar a sessão no servidor:', err);
+    }
+
     setActiveUser(null);
     setWishlist([]);
     setCart([]);
@@ -1544,7 +1569,7 @@ export default function App() {
             )}
 
             {/* Page View: ADMIN DASHBOARD PANEL */}
-            {activeView === 'admin' && activeUser?.email?.toLowerCase().trim() === 'lucasbergaminipedrovalinhos@gmail.com' && (
+            {activeView === 'admin' && activeUser?.role === 'admin' && (
               <AdminPanel 
                 products={products}
                 onAddProduct={handleAddProduct}

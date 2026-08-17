@@ -14,6 +14,16 @@ const PORT = 3000;
 // Security: Disable express fingerprint header
 app.disable("x-powered-by");
 
+// Security: Only trust the hop(s) added by our own reverse proxy so that a client
+// cannot spoof X-Forwarded-For and bypass the IP based rate limiters.
+// Set TRUST_PROXY_HOPS=0 when the process is exposed directly, without any proxy.
+const TRUST_PROXY_HOPS = Number.isFinite(Number(process.env.TRUST_PROXY_HOPS))
+  ? Number(process.env.TRUST_PROXY_HOPS)
+  : 1;
+app.set("trust proxy", TRUST_PROXY_HOPS);
+
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
+
 // Security: Global Security Headers Middleware with HSTS, CSP, COOP, CORP
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -60,7 +70,9 @@ function createRateLimiter(options: {
   message?: string;
 }) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const rawIp = (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.socket.remoteAddress || "unknown_ip";
+    // req.ip is resolved through the "trust proxy" setting above, so a forged
+    // X-Forwarded-For header cannot be used to reset the counter.
+    const rawIp = req.ip || req.socket.remoteAddress || "unknown_ip";
     const key = `${req.path}:${rawIp}`;
     const now = Date.now();
 
@@ -165,6 +177,119 @@ function safeCompare(a: string, b: string): boolean {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Session handling: signed, httpOnly cookie.
+// The previous "user_email" cookie was written by the browser and therefore
+// forgeable by anyone. Identity is now carried by an HMAC signed token that the
+// client cannot mint or tamper with.
+// ---------------------------------------------------------------------------
+const SESSION_COOKIE = "petzora_session";
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ADMIN_EMAIL = "lucasbergaminipedrovalinhos@gmail.com";
+
+const SESSION_SECRET = (() => {
+  const configured = process.env.SESSION_SECRET;
+  if (configured && configured.length >= 32) return configured;
+  if (IS_PRODUCTION) {
+    // Refuse to run in production with an ephemeral secret: sessions would be
+    // silently invalidated on every restart and across instances.
+    throw new Error(
+      "SESSION_SECRET ausente ou muito curta. Defina SESSION_SECRET (>= 32 caracteres) nas variáveis de ambiente."
+    );
+  }
+  console.warn("⚠️ SESSION_SECRET não configurada. Gerando uma chave temporária para desenvolvimento (sessões caem a cada restart).");
+  return crypto.randomBytes(48).toString("hex");
+})();
+
+interface SessionPayload {
+  sub: string;
+  email: string;
+  role: "admin" | "customer";
+  exp: number;
+}
+
+interface AuthedRequest extends express.Request {
+  authUser?: SessionPayload;
+}
+
+function signSessionToken(payload: SessionPayload): string {
+  const body = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
+  const signature = crypto.createHmac("sha256", SESSION_SECRET).update(body).digest("base64url");
+  return `${body}.${signature}`;
+}
+
+function verifySessionToken(token: string | null): SessionPayload | null {
+  if (!token) return null;
+  const [body, signature] = token.split(".");
+  if (!body || !signature) return null;
+
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(body).digest("base64url");
+  if (!safeCompare(signature, expected)) return null;
+
+  try {
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf-8")) as SessionPayload;
+    if (!payload?.sub || !payload?.email || typeof payload.exp !== "number") return null;
+    if (Date.now() > payload.exp) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function resolveRole(user: any): "admin" | "customer" {
+  return user?.role === "admin" ? "admin" : "customer";
+}
+
+function issueSession(res: express.Response, user: any) {
+  const payload: SessionPayload = {
+    sub: user.id,
+    email: String(user.email).toLowerCase().trim(),
+    role: resolveRole(user),
+    exp: Date.now() + SESSION_TTL_MS
+  };
+  res.cookie(SESSION_COOKIE, signSessionToken(payload), {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: IS_PRODUCTION,
+    maxAge: SESSION_TTL_MS,
+    path: "/"
+  });
+}
+
+function clearSession(res: express.Response) {
+  res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: "lax", secure: IS_PRODUCTION, path: "/" });
+}
+
+// Reads the session cookie and re-checks it against the current user record.
+function readSession(req: express.Request): SessionPayload | null {
+  const payload = verifySessionToken(getCookie(req.headers.cookie, SESSION_COOKIE));
+  if (!payload) return null;
+
+  const user = loadUsersFromServer().find((u) => u.id === payload.sub);
+  if (!user) return null;
+
+  // The role always comes from the stored user record, never from the token.
+  return { ...payload, email: String(user.email).toLowerCase().trim(), role: resolveRole(user) };
+}
+
+function requireAuth(req: AuthedRequest, res: express.Response, next: express.NextFunction) {
+  const session = readSession(req);
+  if (!session) {
+    clearSession(res);
+    return res.status(401).json({ error: "Sessão inválida ou expirada. Faça login novamente." });
+  }
+  req.authUser = session;
+  next();
+}
+
+function requireAdmin(req: AuthedRequest, res: express.Response, next: express.NextFunction) {
+  if (req.authUser?.role !== "admin") {
+    console.warn(`[SECURITY AUDIT] Tentativa de acesso administrativo negada para ${req.authUser?.email || "anônimo"} em ${req.path}.`);
+    return res.status(403).json({ error: "Acesso restrito ao administrador." });
+  }
+  next();
+}
+
 // Mercado Pago Credentials
 const getMPPublicKey = () => {
   const key = process.env.MERCADOPAGO_PUBLIC_KEY;
@@ -221,10 +346,12 @@ function loadUsersFromServer(): any[] {
       const data = fs.readFileSync(USERS_FILE, "utf-8");
       const users = JSON.parse(data);
       let updated = false;
-      // Guarantee each loaded user has a hashed password
+      // An account without a stored hash cannot be logged into: it is flagged so
+      // the owner has to go through the password recovery flow. Never fall back
+      // to a shared default password.
       users.forEach((u: any) => {
-        if (!u.passwordHash) {
-          u.passwordHash = hashPassword("123456", u.id || "default");
+        if (!u.passwordHash && !u.requiresPasswordReset) {
+          u.requiresPasswordReset = true;
           updated = true;
         }
       });
@@ -236,28 +363,28 @@ function loadUsersFromServer(): any[] {
   } catch (error) {
     console.error("Error reading users.json:", error);
   }
-  // Default pre-seeded users
+  // First run: seed only the administrator account. The password comes from
+  // ADMIN_PASSWORD; when it is absent a random one is generated and printed a
+  // single time, so no account is ever created with a guessable password.
+  const seededAdminPassword = process.env.ADMIN_PASSWORD || crypto.randomBytes(12).toString("base64url");
+  if (!process.env.ADMIN_PASSWORD) {
+    console.warn("=======================================================");
+    console.warn("[SECURITY] Conta de administrador criada com senha aleatória.");
+    console.warn(`[SECURITY] E-mail: ${ADMIN_EMAIL}`);
+    console.warn(`[SECURITY] Senha inicial: ${seededAdminPassword}`);
+    console.warn("[SECURITY] Anote e troque esta senha no primeiro acesso. Ela não será exibida novamente.");
+    console.warn("=======================================================");
+  }
+
   const defaultUsers = [
     {
       id: "user-admin",
       firstName: "Lucas",
       lastName: "Bergamini",
-      email: "lucasbergaminipedrovalinhos@gmail.com",
+      email: ADMIN_EMAIL,
       phone: "(11) 98888-7777",
       role: "admin",
-      passwordHash: hashPassword("123456", "user-admin"),
-      addresses: [],
-      wishlist: [],
-      orders: []
-    },
-    {
-      id: "user-demo1",
-      firstName: "Thiago",
-      lastName: "Mendes",
-      email: "thiago@exemplo.com",
-      phone: "(11) 98888-1111",
-      role: "customer",
-      passwordHash: hashPassword("123456", "user-demo1"),
+      passwordHash: hashPassword(seededAdminPassword, "user-admin"),
       addresses: [],
       wishlist: [],
       orders: []
@@ -466,8 +593,16 @@ app.post("/api/login", loginRateLimiter, (req, res) => {
   const users = loadUsersFromServer();
   const normalizedEmail = email.toLowerCase().trim();
   const user = users.find((u) => u.email.toLowerCase().trim() === normalizedEmail);
+  // Same status and message for unknown e-mail and wrong password, so the
+  // endpoint cannot be used to enumerate registered accounts.
   if (!user) {
-    return res.status(404).json({ error: "E-mail ou senha incorretos." });
+    return res.status(401).json({ error: "E-mail ou senha incorretos." });
+  }
+
+  if (!user.passwordHash) {
+    return res.status(401).json({
+      error: "Esta conta não possui senha definida. Use a opção \"Esqueci minha senha\" para criar uma."
+    });
   }
 
   // Verify salted hash with timing-safe comparison (with automatic legacy hash upgrade)
@@ -486,9 +621,28 @@ app.post("/api/login", loginRateLimiter, (req, res) => {
     return res.status(401).json({ error: "E-mail ou senha incorretos." });
   }
 
+  issueSession(res, user);
+
   // Exclude passwordHash from response payload
   const { passwordHash, ...userWithoutPassword } = user;
-  return res.json({ success: true, user: userWithoutPassword });
+  return res.json({ success: true, user: { ...userWithoutPassword, role: resolveRole(user) } });
+});
+
+// API: Terminate the current session
+app.post("/api/logout", (req, res) => {
+  clearSession(res);
+  return res.json({ success: true });
+});
+
+// API: Return the user bound to the current session cookie
+app.get("/api/me", requireAuth, (req: AuthedRequest, res) => {
+  const user = loadUsersFromServer().find((u) => u.id === req.authUser!.sub);
+  if (!user) {
+    clearSession(res);
+    return res.status(401).json({ error: "Sessão inválida." });
+  }
+  const { passwordHash, ...userWithoutPassword } = user;
+  return res.json({ success: true, user: { ...userWithoutPassword, role: resolveRole(user) } });
 });
 
 // API: User registration with Zod schema validation
@@ -515,7 +669,9 @@ app.post("/api/register", registerRateLimiter, (req, res) => {
     email: normalizedEmail,
     phone: sanitizeInput(phone) || "(11) 99999-0000",
     cpf: cpf ? sanitizeInput(cpf) : undefined,
-    role: normalizedEmail === "lucasbergaminipedrovalinhos@gmail.com" ? "admin" : "customer",
+    // Self-registration never grants elevated privileges; the administrator
+    // account is provisioned by the server seed only.
+    role: "customer",
     passwordHash: hashPassword(password, newUserId),
     addresses: [],
     wishlist: [],
@@ -523,7 +679,9 @@ app.post("/api/register", registerRateLimiter, (req, res) => {
   };
   users.push(newUser);
   saveUsersToServer(users);
-  
+
+  issueSession(res, newUser);
+
   const { passwordHash, ...userWithoutPassword } = newUser;
   return res.json({ success: true, user: userWithoutPassword });
 });
@@ -677,6 +835,7 @@ app.post("/api/reset-password", resetCodeLimiter, (req, res) => {
 
   // Update password with salted hash
   users[userIndex].passwordHash = hashPassword(password, users[userIndex].id);
+  delete users[userIndex].requiresPasswordReset;
   saveUsersToServer(users);
 
   // Clear reset code
@@ -688,17 +847,10 @@ app.post("/api/reset-password", resetCodeLimiter, (req, res) => {
 
 
 
-// API: Get orders (User-specific only to prevent exposing other clients' packages)
-app.get("/api/orders", (req, res) => {
-  const emailQuery = req.query.email as string;
-  const emailCookie = getCookie(req.headers.cookie, "user_email");
-  const email = (emailQuery || emailCookie || "").toLowerCase().trim();
-
+// API: Get orders (scoped to the authenticated session, never to a query param)
+app.get("/api/orders", requireAuth, (req: AuthedRequest, res) => {
+  const email = req.authUser!.email;
   const allOrders = loadOrdersFromServer();
-
-  if (!email) {
-    return res.json([]);
-  }
 
   // Each comprador must only have access to their own automated tracking and orders
   const userOrders = allOrders.filter(
@@ -707,27 +859,22 @@ app.get("/api/orders", (req, res) => {
   return res.json(userOrders);
 });
 
-// API: Get all orders for Admin Panel (securely limited strictly to the administrator account)
-app.get("/api/admin/orders", (req, res) => {
-  const emailQuery = req.query.email as string;
-  const emailCookie = getCookie(req.headers.cookie, "user_email");
-  const email = (emailQuery || emailCookie || "").toLowerCase().trim();
-
-  if (email === "lucasbergaminipedrovalinhos@gmail.com") {
-    const allOrders = loadOrdersFromServer();
-    const filteredOrders = allOrders.filter(o => o.status !== "pending");
-    return res.json(filteredOrders);
-  } else {
-    return res.status(403).json({ error: "Access denied" });
-  }
+// API: Get all orders for Admin Panel (restricted to the administrator session)
+app.get("/api/admin/orders", requireAuth, requireAdmin, (req, res) => {
+  const allOrders = loadOrdersFromServer();
+  const filteredOrders = allOrders.filter(o => o.status !== "pending");
+  return res.json(filteredOrders);
 });
 
 // API: Create new order
-app.post("/api/orders", paymentRateLimiter, (req, res) => {
+app.post("/api/orders", paymentRateLimiter, requireAuth, (req: AuthedRequest, res) => {
   const newOrder = req.body;
   if (!newOrder || !newOrder.id) {
     return res.status(400).json({ error: "Invalid order data" });
   }
+
+  // The owner of the order is taken from the session, not from the payload.
+  newOrder.userEmail = req.authUser!.email;
 
   // Check if this payment was already approved via polling/webhook
   const paymentId = newOrder.paymentDetails?.paymentId;
@@ -737,11 +884,19 @@ app.post("/api/orders", paymentRateLimiter, (req, res) => {
   }
 
   const allOrders = loadOrdersFromServer();
-  
+
+  // An existing order may only be re-sent by its own owner, so a crafted id
+  // cannot be used to overwrite another customer's order.
+  const existing = allOrders.find(o => o.id === newOrder.id);
+  if (existing && existing.userEmail && existing.userEmail.toLowerCase().trim() !== req.authUser!.email) {
+    console.warn(`[SECURITY AUDIT] ${req.authUser!.email} tentou sobrescrever o pedido ${newOrder.id} de outro cliente.`);
+    return res.status(403).json({ error: "Pedido pertence a outro cliente." });
+  }
+
   // Prevent duplicate IDs by filtering any existing order with the same ID
   const filtered = allOrders.filter(o => o.id !== newOrder.id);
   filtered.unshift(newOrder); // Add to the top of the list
-  
+
   saveOrdersToServer(filtered);
   res.json({ success: true, order: newOrder });
 });
@@ -859,10 +1014,22 @@ function runTrackingSimulation(orderId: string, trackingCode: string) {
   }
 }
 
-// API: Update order status or tracking code
-app.put("/api/orders/:id", (req, res) => {
+// API: Update order status or tracking code (administrator only)
+const orderUpdateZodSchema = z.object({
+  status: z.enum(["pending", "processing", "shipped", "delivered", "cancelled"]).optional(),
+  trackingCode: z.string().max(60).optional()
+});
+
+app.put("/api/orders/:id", requireAuth, requireAdmin, (req, res) => {
   const orderId = req.params.id;
-  const updates = req.body; // e.g., { status, trackingCode }
+
+  // Only these two fields may be changed; everything else in the payload is
+  // ignored so totals, addresses or payment data cannot be rewritten.
+  const parseResult = orderUpdateZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    return res.status(400).json({ error: parseResult.error.issues[0]?.message || "Dados de atualização inválidos." });
+  }
+  const updates = parseResult.data;
 
   const allOrders = loadOrdersFromServer();
   let updatedOrder = null;
@@ -871,8 +1038,8 @@ app.put("/api/orders/:id", (req, res) => {
     if (o.id === orderId) {
       // If saving trackingCode, force status to "shipped" ("Despachado")
       const updatedStatus = updates.trackingCode ? "shipped" : (updates.status || o.status);
-      const updated = { 
-        ...o, 
+      const updated = {
+        ...o,
         ...updates,
         status: updatedStatus
       };
@@ -906,15 +1073,10 @@ function getCookie(cookieString: string | undefined, name: string): string | nul
 
 // Security gate for direct URL access to /admin-petzora
 app.get("/admin-petzora", (req, res, next) => {
-  const emailQuery = req.query.email as string;
-  const emailCookie = getCookie(req.headers.cookie, "user_email");
-  const email = emailQuery || emailCookie;
+  const session = readSession(req);
 
-  if (
-    email &&
-    email.toLowerCase().trim() === "lucasbergaminipedrovalinhos@gmail.com"
-  ) {
-    if (process.env.NODE_ENV === "production") {
+  if (session?.role === "admin") {
+    if (IS_PRODUCTION) {
       return res.sendFile(path.join(process.cwd(), "dist", "index.html"));
     }
     return next();
