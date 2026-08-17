@@ -120,36 +120,36 @@ export default function SidebarCart({
       <div className="absolute inset-y-0 right-0 max-w-full flex pl-10">
         
         {/* Cart side pane content */}
-        <div className="w-screen max-w-md bg-white shadow-2xl flex flex-col h-full border-l border-gray-100">
+        <div className="w-screen max-w-md bg-white shadow-2xl flex flex-col h-full border-l border-slate-100">
           
           {/* Header */}
-          <div className="px-6 py-5 border-b border-gray-100 flex items-center justify-between bg-gray-50/50">
-            <div className="flex items-center space-x-2">
-              <h2 className="text-lg font-extrabold text-gray-900">Seu Carrinho</h2>
-              <span className="px-2.5 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs font-bold">
+          <div className="px-6 py-5 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+            <div className="flex items-center space-x-2.5">
+              <h2 className="text-lg font-black text-slate-900 font-display">Seu Carrinho</h2>
+              <span className="px-2.5 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs font-black font-mono">
                 {cart.length} {cart.length === 1 ? 'item' : 'itens'}
               </span>
             </div>
             <button 
               onClick={onClose}
-              className="p-1.5 rounded-lg text-gray-400 hover:text-gray-900 hover:bg-gray-100 transition-colors cursor-pointer"
+              className="p-2 rounded-xl text-slate-400 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer"
             >
               <X size={18} />
             </button>
           </div>
 
           {/* Cart main list / empty visual state */}
-          <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          <div className="flex-1 overflow-y-auto p-6 space-y-5">
             
             {/* Free shipping progress bar */}
             {cart.length > 0 && (
-              <div className="p-4 bg-orange-50 border border-orange-100 rounded-2xl space-y-2">
+              <div className="p-4 bg-orange-50 border border-orange-200/80 rounded-2xl space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-orange-800">
-                    🎉 Parabéns! Sua compra possui Frete Grátis!
+                  <span className="font-bold text-orange-900">
+                    🎉 Parabéns! Você ganhou Frete Grátis!
                   </span>
                 </div>
-                <div className="w-full h-2 bg-orange-200/50 rounded-full overflow-hidden">
+                <div className="w-full h-2 bg-orange-200/60 rounded-full overflow-hidden">
                   <div 
                     className="h-full bg-orange-500 rounded-full transition-all duration-500"
                     style={{ width: '100%' }}
@@ -160,40 +160,40 @@ export default function SidebarCart({
 
             {cart.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-20 text-center space-y-4">
-                <div className="h-20 w-20 rounded-full bg-blue-50 flex items-center justify-center text-blue-600 text-3xl">
+                <div className="h-20 w-20 rounded-3xl bg-blue-50 border border-blue-100 flex items-center justify-center text-blue-600 text-3xl shadow-inner">
                   🛒
                 </div>
                 <div className="space-y-1">
-                  <h3 className="font-bold text-gray-900 text-sm">Seu carrinho está vazio</h3>
-                  <p className="text-xs text-gray-500 max-w-[240px]">
-                    Navegue pela loja e adicione produtos incríveis para alegrar o dia do seu pet!
+                  <h3 className="font-black text-slate-900 text-base font-display">Seu carrinho está vazio</h3>
+                  <p className="text-xs text-slate-500 max-w-[240px]">
+                    Navegue pelo catálogo e escolha os melhores produtos para mimar seu cãozinho!
                   </p>
                 </div>
                 <button
                   onClick={onClose}
-                  className="bg-blue-600 hover:bg-orange-500 text-white font-bold text-xs px-6 py-2.5 rounded-xl transition-colors cursor-pointer"
+                  className="bg-blue-600 hover:bg-orange-500 text-white font-bold text-xs px-6 py-3 rounded-2xl transition-colors cursor-pointer shadow-sm"
                 >
-                  Continuar Comprando
+                  Explorar Produtos
                 </button>
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className="space-y-3">
                 {cart.map((item) => (
                   <div 
                     key={item.product.id}
-                    className="flex items-center space-x-3.5 p-3 rounded-xl border border-gray-100 bg-gray-50/50 hover:bg-white hover:shadow-xs transition-all relative"
+                    className="flex items-center space-x-3.5 p-3.5 rounded-2xl border border-slate-200/80 bg-white hover:border-slate-300 hover:shadow-2xs transition-all relative"
                   >
                     {/* Thumbnail */}
-                    <div className="w-16 h-16 rounded-lg overflow-hidden bg-gray-50 shrink-0 border border-gray-100">
+                    <div className="w-16 h-16 rounded-xl overflow-hidden bg-slate-50 shrink-0 border border-slate-100">
                       <img src={item.product.images[0]} alt={item.product.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
                     </div>
 
                     {/* Meta information */}
-                    <div className="flex-1 space-y-1 min-w-0">
-                      <h4 className="text-xs font-bold text-gray-900 leading-tight line-clamp-2 pr-4">
+                    <div className="flex-1 space-y-1 min-w-0 pr-6">
+                      <h4 className="text-xs font-bold text-slate-900 leading-tight line-clamp-1">
                         {item.product.name}
                       </h4>
-                      <p className="text-xs font-black text-gray-900">
+                      <p className="text-xs font-black text-slate-900 font-display">
                         R$ {item.product.price.toFixed(2).replace('.', ',')}
                       </p>
 
@@ -202,17 +202,17 @@ export default function SidebarCart({
                         <button
                           onClick={() => onUpdateQty(item.product.id, item.quantity - 1)}
                           disabled={item.quantity <= 1}
-                          className="p-1 rounded bg-gray-200 text-gray-600 hover:bg-gray-300 disabled:opacity-40 transition-colors cursor-pointer"
+                          className="p-1 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 disabled:opacity-30 transition-colors cursor-pointer"
                         >
-                          <Minus size={10} />
+                          <Minus size={11} />
                         </button>
-                        <span className="text-xs font-bold text-gray-800 text-center w-6">{item.quantity}</span>
+                        <span className="text-xs font-bold text-slate-800 text-center w-6 font-mono">{item.quantity}</span>
                         <button
                           onClick={() => onUpdateQty(item.product.id, item.quantity + 1)}
                           disabled={item.quantity >= item.product.stock}
-                          className="p-1 rounded bg-gray-200 text-gray-600 hover:bg-gray-300 disabled:opacity-40 transition-colors cursor-pointer"
+                          className="p-1 rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 disabled:opacity-30 transition-colors cursor-pointer"
                         >
-                          <Plus size={10} />
+                          <Plus size={11} />
                         </button>
                       </div>
                     </div>
@@ -220,10 +220,10 @@ export default function SidebarCart({
                     {/* Delete Item button */}
                     <button
                       onClick={() => onRemoveItem(item.product.id)}
-                      className="absolute top-3 right-3 text-gray-400 hover:text-red-500 p-1 rounded-lg hover:bg-gray-100 transition-colors cursor-pointer"
+                      className="absolute top-3 right-3 text-slate-400 hover:text-rose-500 p-1.5 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer"
                       title="Excluir produto"
                     >
-                      <Trash2 size={14} />
+                      <Trash2 size={15} />
                     </button>
 
                   </div>
@@ -232,77 +232,77 @@ export default function SidebarCart({
             )}
 
             {cart.length > 0 && (
-              <div className="space-y-4 pt-4 border-t border-gray-100">
+              <div className="space-y-4 pt-3 border-t border-slate-100">
                 
                 {/* Simulated CEP Freight Calculator widget */}
-                <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100 space-y-2.5">
-                  <div className="flex items-center justify-between text-xs font-bold text-gray-900">
+                <div className="p-4 bg-slate-50/80 rounded-2xl border border-slate-200/80 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-900">
                     <span className="flex items-center space-x-1.5">
                       <Truck size={14} className="text-blue-600" />
                       <span>Calcular Frete</span>
                     </span>
-                    <span className="text-[10px] text-gray-400 font-medium">CEP brasileiro</span>
+                    <span className="text-[10px] text-slate-400 font-medium">Envio Expresso</span>
                   </div>
                   
-                  <form onSubmit={handleCalculateShipping} className="flex gap-1.5">
+                  <form onSubmit={handleCalculateShipping} className="flex gap-2">
                     <input 
                       type="text"
                       placeholder="Ex: 01311-200"
                       value={cep}
                       onChange={(e) => setCep(e.target.value)}
-                      className="bg-white border border-gray-200 rounded-xl px-3 py-1.5 text-xs w-full focus:outline-none focus:ring-1 focus:ring-blue-500"
+                      className="bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs w-full focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 font-mono"
                     />
                     <button
                       type="submit"
-                      className="bg-blue-600 hover:bg-orange-500 text-white font-bold text-xs px-4 rounded-xl transition-colors cursor-pointer shrink-0"
+                      className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2 rounded-xl transition-colors cursor-pointer shrink-0"
                     >
                       Calcular
                     </button>
                   </form>
 
                   {shippingCalculated && (
-                    <div className="bg-white p-2.5 rounded-lg border border-gray-100 text-xs flex justify-between items-center">
-                      <span className="text-gray-500">Entrega em até {shippingDays} dias</span>
-                      <span className="font-bold text-green-600">
-                        {shippingFee === 0 ? 'Frete Grátis' : `R$ ${shippingFee.toFixed(2).replace('.', ',')}`}
+                    <div className="bg-white p-3 rounded-xl border border-slate-200 text-xs flex justify-between items-center">
+                      <span className="text-slate-600 font-medium">Prazo estimado: {shippingDays} a 4 dias úteis</span>
+                      <span className="font-black text-emerald-600 uppercase text-[11px]">
+                        Frete Grátis
                       </span>
                     </div>
                   )}
                 </div>
 
                 {/* Promo Coupon Form */}
-                <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100 space-y-2.5">
-                  <span className="flex items-center space-x-1.5 text-xs font-bold text-gray-900">
+                <div className="p-4 bg-slate-50/80 rounded-2xl border border-slate-200/80 space-y-2.5">
+                  <span className="flex items-center space-x-1.5 text-xs font-bold text-slate-900">
                     <Ticket size={14} className="text-blue-600" />
-                    <span>Aplicar Cupom</span>
+                    <span>Cupom Promocional</span>
                   </span>
                   
                   {activeCoupon ? (
-                    <div className="bg-blue-100/60 border border-blue-200/50 p-2.5 rounded-xl flex items-center justify-between text-xs">
-                      <span className="font-bold text-blue-800 flex items-center space-x-1">
-                        <Percent size={12} />
-                        <span>Cupom {activeCoupon.code}</span>
+                    <div className="bg-blue-50 border border-blue-200 p-3 rounded-xl flex items-center justify-between text-xs">
+                      <span className="font-bold text-blue-900 flex items-center space-x-1.5">
+                        <Percent size={13} className="text-blue-600" />
+                        <span>Cupom {activeCoupon.code} aplicado</span>
                       </span>
                       <button 
                         onClick={handleRemoveCoupon} 
-                        className="text-blue-600 hover:text-red-500 font-bold"
+                        className="text-rose-500 hover:text-rose-600 font-bold text-xs cursor-pointer"
                         title="Remover cupom"
                       >
                         Remover
                       </button>
                     </div>
                   ) : (
-                    <form onSubmit={handleApplyCoupon} className="flex gap-1.5">
+                    <form onSubmit={handleApplyCoupon} className="flex gap-2">
                       <input 
                         type="text"
                         placeholder="Ex: PETZORA10"
                         value={couponCode}
                         onChange={(e) => setCouponCode(e.target.value)}
-                        className="bg-white border border-gray-200 rounded-xl px-3 py-1.5 text-xs w-full focus:outline-none focus:ring-1 focus:ring-blue-500 uppercase"
+                        className="bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs w-full focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 uppercase font-mono"
                       />
                       <button
                         type="submit"
-                        className="bg-blue-600 hover:bg-orange-500 text-white font-bold text-xs px-4 rounded-xl transition-colors cursor-pointer shrink-0"
+                        className="bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs px-4 py-2 rounded-xl transition-colors cursor-pointer shrink-0"
                       >
                         Aplicar
                       </button>
@@ -317,33 +317,33 @@ export default function SidebarCart({
 
           {/* Pricing summary & Checkout Trigger */}
           {cart.length > 0 && (
-            <div className="p-6 border-t border-gray-100 bg-gray-50 space-y-4">
+            <div className="p-6 border-t border-slate-100 bg-slate-50/70 space-y-4">
               
               <div className="space-y-2 text-xs">
-                <div className="flex justify-between text-gray-500">
+                <div className="flex justify-between text-slate-600">
                   <span>Subtotal</span>
-                  <span className="font-bold text-gray-900">R$ {subtotal.toFixed(2).replace('.', ',')}</span>
+                  <span className="font-bold text-slate-900 font-mono">R$ {subtotal.toFixed(2).replace('.', ',')}</span>
                 </div>
                 {discountValue > 0 && (
-                  <div className="flex justify-between text-green-600">
+                  <div className="flex justify-between text-emerald-600 font-semibold">
                     <span>Desconto ({activeCoupon?.code})</span>
-                    <span className="font-bold">- R$ {discountValue.toFixed(2).replace('.', ',')}</span>
+                    <span className="font-bold font-mono">- R$ {discountValue.toFixed(2).replace('.', ',')}</span>
                   </div>
                 )}
-                <div className="flex justify-between text-gray-500">
+                <div className="flex justify-between text-slate-600">
                   <span>Frete</span>
-                  <span className="font-bold text-green-600">
+                  <span className="font-black text-emerald-600 uppercase text-[11px]">
                     Grátis
                   </span>
                 </div>
-                <div className="flex justify-between text-sm pt-2 border-t border-gray-200 text-gray-900">
+                <div className="flex justify-between text-sm pt-2.5 border-t border-slate-200 text-slate-900">
                   <span className="font-extrabold">Total</span>
-                  <span className="font-black text-base text-blue-600">
+                  <span className="font-black text-lg text-blue-600 font-display">
                     R$ {total.toFixed(2).replace('.', ',')}
                   </span>
                 </div>
-                <div className="text-right text-[10px] text-gray-400">
-                  ou em até 12x de R$ {(total / 12).toFixed(2).replace('.', ',')}
+                <div className="text-right text-[10px] text-slate-400 font-medium">
+                  ou até 3x de R$ {(total / 3).toFixed(2).replace('.', ',')} sem juros
                 </div>
               </div>
 
@@ -351,22 +351,22 @@ export default function SidebarCart({
               <div className="space-y-2 pt-1">
                 <button
                   onClick={onNavigateToCheckout}
-                  className="w-full bg-blue-600 hover:bg-orange-500 text-white font-extrabold text-sm py-4 px-6 rounded-xl shadow-lg shadow-blue-600/15 hover:shadow-orange-500/15 transition-all duration-300 flex items-center justify-center space-x-2 cursor-pointer"
+                  className="w-full bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-black text-sm py-4 px-6 rounded-2xl shadow-lg shadow-blue-600/20 hover:shadow-blue-600/30 transition-all duration-200 flex items-center justify-center space-x-2 cursor-pointer active:scale-98"
                 >
-                  <span>Finalizar Compra</span>
-                  <ArrowRight size={14} />
+                  <span>Avançar para o Checkout</span>
+                  <ArrowRight size={15} />
                 </button>
                 <button
                   onClick={onClose}
-                  className="w-full bg-transparent hover:bg-gray-100 text-gray-500 font-bold text-xs py-2.5 rounded-xl transition-colors cursor-pointer"
+                  className="w-full bg-transparent hover:bg-slate-100 text-slate-500 font-bold text-xs py-2.5 rounded-xl transition-colors cursor-pointer"
                 >
                   Continuar Comprando
                 </button>
               </div>
 
-              <div className="flex items-center justify-center space-x-1 text-[10px] text-gray-400">
-                <ShieldCheck size={12} className="text-green-500" />
-                <span>Compra segura garantida e protegida</span>
+              <div className="flex items-center justify-center space-x-1.5 text-[11px] text-slate-400 font-medium">
+                <ShieldCheck size={13} className="text-emerald-500" />
+                <span>Ambiente Criptografado & Compra Protegida</span>
               </div>
 
             </div>

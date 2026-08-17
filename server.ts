@@ -6,9 +6,164 @@ import fs from "fs";
 import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import nodemailer from "nodemailer";
+import { z } from "zod";
 
 const app = express();
 const PORT = 3000;
+
+// Security: Disable express fingerprint header
+app.disable("x-powered-by");
+
+// Security: Global Security Headers Middleware with HSTS, CSP, COOP, CORP
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("X-XSS-Protection", "1; mode=block");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  res.setHeader("X-Permitted-Cross-Domain-Policies", "none");
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://sdk.mercadopago.com https://www.mercadopago.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self' https://api.mercadopago.com https://*.mercadopago.com https://api.ipify.org;"
+  );
+  next();
+});
+
+// Security: Request payload limit to prevent DoS
+app.use(express.json({ limit: "500kb" }));
+
+// Security: In-Memory Rate Limiting Engine with periodic memory garbage collection and suspicious attempt logging
+interface RateLimitEntry {
+  count: number;
+  resetTime: number;
+  blockedUntil?: number;
+}
+const rateLimitMap = new Map<string, RateLimitEntry>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of rateLimitMap.entries()) {
+    if (now > entry.resetTime && (!entry.blockedUntil || now > entry.blockedUntil)) {
+      rateLimitMap.delete(key);
+    }
+  }
+}, 10 * 60 * 1000);
+
+function createRateLimiter(options: {
+  windowMs: number;
+  maxAttempts: number;
+  blockDurationMs?: number;
+  message?: string;
+}) {
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const rawIp = (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.socket.remoteAddress || "unknown_ip";
+    const key = `${req.path}:${rawIp}`;
+    const now = Date.now();
+
+    let entry = rateLimitMap.get(key);
+
+    if (entry) {
+      if (entry.blockedUntil && now < entry.blockedUntil) {
+        const retryAfterSec = Math.ceil((entry.blockedUntil - now) / 1000);
+        console.warn(`[SECURITY AUDIT] Blocked request attempt from IP ${rawIp} on route ${req.path}. User-Agent: ${req.headers["user-agent"] || "unknown"}. Retry-After: ${retryAfterSec}s.`);
+        res.setHeader("Retry-After", retryAfterSec);
+        return res.status(429).json({
+          error: options.message || `Muitas tentativas. Bloqueio temporário de segurança. Tente novamente em ${retryAfterSec}s.`,
+          retryAfter: retryAfterSec
+        });
+      }
+
+      if (now > entry.resetTime) {
+        entry = { count: 1, resetTime: now + options.windowMs };
+        rateLimitMap.set(key, entry);
+      } else {
+        entry.count += 1;
+        if (entry.count > options.maxAttempts) {
+          if (options.blockDurationMs) {
+            entry.blockedUntil = now + options.blockDurationMs;
+          }
+          const retryAfterSec = Math.ceil(((entry.blockedUntil || entry.resetTime) - now) / 1000);
+          console.warn(`[SECURITY AUDIT] SUSPICIOUS BRUTE FORCE / ABUSE DETECTED from IP ${rawIp} on route ${req.path}. User-Agent: ${req.headers["user-agent"] || "unknown"}. Blocked for ${retryAfterSec}s.`);
+          res.setHeader("Retry-After", retryAfterSec);
+          return res.status(429).json({
+            error: options.message || `Muitas tentativas consecutivas detectadas. Bloqueio de segurança temporário de ${retryAfterSec}s.`,
+            retryAfter: retryAfterSec
+          });
+        }
+      }
+    } else {
+      rateLimitMap.set(key, { count: 1, resetTime: now + options.windowMs });
+    }
+
+    next();
+  };
+}
+
+// Zod Validation Schemas for Form Endpoints
+const loginZodSchema = z.object({
+  email: z.string().email("E-mail inválido").max(255),
+  password: z.string().min(1, "Senha obrigatória").max(100)
+});
+
+const registerZodSchema = z.object({
+  firstName: z.string().min(1, "Nome obrigatório").max(50),
+  lastName: z.string().max(50).optional(),
+  email: z.string().email("E-mail inválido").max(255),
+  phone: z.string().min(10, "Telefone inválido").max(30),
+  cpf: z.string().optional(),
+  password: z.string().min(6, "Senha com mínimo de 6 caracteres").max(100)
+});
+
+const forgotPasswordZodSchema = z.object({
+  email: z.string().email("E-mail inválido").max(255)
+});
+
+const verifyResetCodeZodSchema = z.object({
+  email: z.string().email("E-mail inválido").max(255),
+  code: z.string().min(4).max(10)
+});
+
+const resetPasswordZodSchema = z.object({
+  email: z.string().email("E-mail inválido").max(255),
+  code: z.string().min(4).max(10),
+  password: z.string().min(6, "Mínimo 6 caracteres").max(100)
+});
+
+// Input sanitizer helper for server
+function sanitizeInput(str: any): string {
+  if (typeof str !== "string") return "";
+  return str
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/<[^>]+>/g, "")
+    .trim();
+}
+
+// Password hashing with Pepper & Salt + Constant-time string verification
+const SERVER_PEPPER = process.env.PASSWORD_PEPPER || "petzora_sec_pepper_v2_2026";
+
+function hashPassword(password: string, salt: string = "petzora_user_salt"): string {
+  return crypto.createHash("sha256").update(`${password || ""}::${salt}::${SERVER_PEPPER}`).digest("hex");
+}
+
+function legacyHashPassword(password: string): string {
+  return crypto.createHash("sha256").update(password || "").digest("hex");
+}
+
+function safeCompare(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  try {
+    const bufA = Buffer.from(a, "utf-8");
+    const bufB = Buffer.from(b, "utf-8");
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
+}
 
 // Mercado Pago Credentials
 const getMPPublicKey = () => {
@@ -59,11 +214,6 @@ function saveOrdersToServer(orders: any[]) {
 
 const USERS_FILE = path.join(process.cwd(), "users.json");
 
-// Hash function using SHA-256
-function hashPassword(password: string): string {
-  return crypto.createHash("sha256").update(password || "").digest("hex");
-}
-
 // Helper to load users from users.json
 function loadUsersFromServer(): any[] {
   try {
@@ -74,7 +224,7 @@ function loadUsersFromServer(): any[] {
       // Guarantee each loaded user has a hashed password
       users.forEach((u: any) => {
         if (!u.passwordHash) {
-          u.passwordHash = hashPassword("123456");
+          u.passwordHash = hashPassword("123456", u.id || "default");
           updated = true;
         }
       });
@@ -95,7 +245,7 @@ function loadUsersFromServer(): any[] {
       email: "lucasbergaminipedrovalinhos@gmail.com",
       phone: "(11) 98888-7777",
       role: "admin",
-      passwordHash: hashPassword("123456"),
+      passwordHash: hashPassword("123456", "user-admin"),
       addresses: [],
       wishlist: [],
       orders: []
@@ -107,7 +257,7 @@ function loadUsersFromServer(): any[] {
       email: "thiago@exemplo.com",
       phone: "(11) 98888-1111",
       role: "customer",
-      passwordHash: hashPassword("123456"),
+      passwordHash: hashPassword("123456", "user-demo1"),
       addresses: [],
       wishlist: [],
       orders: []
@@ -146,9 +296,6 @@ function updateOrderStatusByPaymentId(paymentId: string, status: string) {
     console.error("Error updating order status by payment ID:", error);
   }
 }
-
-// JSON body parser
-app.use(express.json());
 
 // Function to send email and SMS notifications to the administrator
 async function sendAdminNotification(orderData: {
@@ -270,23 +417,73 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok", service: "Petzora Payment Hub" });
 });
 
-// API: User login with lookup verification and strict password hash verification
-app.post("/api/login", (req, res) => {
-  const { email, password } = req.body;
-  if (!email) {
-    return res.status(400).json({ error: "E-mail é obrigatório." });
+// Rate limiters for security against brute-force attacks
+const loginRateLimiter = createRateLimiter({
+  windowMs: 3 * 60 * 1000,
+  maxAttempts: 8,
+  blockDurationMs: 5 * 60 * 1000,
+  message: "Muitas tentativas de login consecutivas. Por motivos de segurança, aguarde alguns minutos."
+});
+
+const registerRateLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 6,
+  blockDurationMs: 15 * 60 * 1000,
+  message: "Limite de cadastros excedido para este endereço IP. Tente mais tarde."
+});
+
+const forgotPasswordLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 4,
+  blockDurationMs: 10 * 60 * 1000,
+  message: "Muitas solicitações de recuperação de senha. Aguarde alguns minutos."
+});
+
+const resetCodeLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxAttempts: 5,
+  blockDurationMs: 10 * 60 * 1000,
+  message: "Muitas tentativas incorretas de código de verificação."
+});
+
+const paymentRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxAttempts: 15,
+  blockDurationMs: 2 * 60 * 1000,
+  message: "Muitas requisições de pagamento ou pedidos consecutivos. Aguarde um instante."
+});
+
+// API: User login with rate limiter, Zod schema validation, and constant-time password verification
+app.post("/api/login", loginRateLimiter, (req, res) => {
+  const parseResult = loginZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    const errMessage = parseResult.error.issues[0]?.message || "Dados de login inválidos.";
+    return res.status(400).json({ error: errMessage });
   }
+
+  const { email, password } = parseResult.data;
+
   const users = loadUsersFromServer();
   const normalizedEmail = email.toLowerCase().trim();
   const user = users.find((u) => u.email.toLowerCase().trim() === normalizedEmail);
   if (!user) {
-    return res.status(404).json({ error: "Usuário não encontrado ou não cadastrado" });
+    return res.status(404).json({ error: "E-mail ou senha incorretos." });
   }
 
-  // Strict verification of password hash
-  const inputHash = hashPassword(password || "");
-  if (user.passwordHash !== inputHash) {
-    return res.status(401).json({ error: "E-mail ou senha incorretos" });
+  // Verify salted hash with timing-safe comparison (with automatic legacy hash upgrade)
+  const currentSaltedHash = hashPassword(password, user.id);
+  const legacyHash = legacyHashPassword(password);
+
+  let isMatch = safeCompare(user.passwordHash, currentSaltedHash);
+  if (!isMatch && safeCompare(user.passwordHash, legacyHash)) {
+    // Automatically upgrade password to salted hash
+    user.passwordHash = currentSaltedHash;
+    saveUsersToServer(users);
+    isMatch = true;
+  }
+
+  if (!isMatch) {
+    return res.status(401).json({ error: "E-mail ou senha incorretos." });
   }
 
   // Exclude passwordHash from response payload
@@ -294,26 +491,32 @@ app.post("/api/login", (req, res) => {
   return res.json({ success: true, user: userWithoutPassword });
 });
 
-// API: User registration
-app.post("/api/register", (req, res) => {
-  const { firstName, lastName, email, phone, cpf, password } = req.body;
-  if (!email) {
-    return res.status(400).json({ error: "E-mail é obrigatório." });
+// API: User registration with Zod schema validation
+app.post("/api/register", registerRateLimiter, (req, res) => {
+  const parseResult = registerZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    const errMessage = parseResult.error.issues[0]?.message || "Dados de cadastro inválidos.";
+    return res.status(400).json({ error: errMessage });
   }
+
+  const { firstName, lastName, email, phone, cpf, password } = parseResult.data;
+
   const users = loadUsersFromServer();
   const normalizedEmail = email.toLowerCase().trim();
   if (users.some((u) => u.email.toLowerCase().trim() === normalizedEmail)) {
-    return res.status(400).json({ error: "E-mail já cadastrado." });
+    return res.status(400).json({ error: "Este e-mail já se encontra cadastrado." });
   }
+
+  const newUserId = `user-${Date.now()}`;
   const newUser = {
-    id: `user-${Date.now()}`,
-    firstName: firstName || "Cliente",
-    lastName: lastName || "",
+    id: newUserId,
+    firstName: sanitizeInput(firstName) || "Cliente",
+    lastName: lastName ? sanitizeInput(lastName) : "",
     email: normalizedEmail,
-    phone: phone || "(11) 99999-0000",
-    cpf: cpf || undefined,
+    phone: sanitizeInput(phone) || "(11) 99999-0000",
+    cpf: cpf ? sanitizeInput(cpf) : undefined,
     role: normalizedEmail === "lucasbergaminipedrovalinhos@gmail.com" ? "admin" : "customer",
-    passwordHash: hashPassword(password || "123456"),
+    passwordHash: hashPassword(password, newUserId),
     addresses: [],
     wishlist: [],
     orders: []
@@ -325,16 +528,18 @@ app.post("/api/register", (req, res) => {
   return res.json({ success: true, user: userWithoutPassword });
 });
 
-// Password recovery map to store email -> { code, expires }
-const passwordResetCodes = new Map<string, { code: string; expires: number }>();
+// Password recovery map to store email -> { code, expires, attempts }
+const passwordResetCodes = new Map<string, { code: string; expires: number; attempts: number }>();
 
-// API: Request password recovery
-app.post("/api/forgot-password", async (req, res) => {
-  const { email } = req.body;
-  if (!email) {
-    return res.status(400).json({ error: "E-mail é obrigatório." });
+// API: Request password recovery with Zod schema validation
+app.post("/api/forgot-password", forgotPasswordLimiter, async (req, res) => {
+  const parseResult = forgotPasswordZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    const errMessage = parseResult.error.issues[0]?.message || "E-mail inválido.";
+    return res.status(400).json({ error: errMessage });
   }
 
+  const { email } = parseResult.data;
   const normalizedEmail = email.toLowerCase().trim();
   const users = loadUsersFromServer();
   const user = users.find((u) => u.email.toLowerCase().trim() === normalizedEmail);
@@ -343,15 +548,15 @@ app.post("/api/forgot-password", async (req, res) => {
     return res.status(404).json({ error: "E-mail não encontrado ou não cadastrado" });
   }
 
-  // Generate 6-digit code
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  // Cryptographically secure 6-digit verification code
+  const code = String(crypto.randomInt(100000, 1000000));
   // Set expiry to 10 minutes
   const expires = Date.now() + 10 * 60 * 1000;
 
-  passwordResetCodes.set(normalizedEmail, { code, expires });
+  passwordResetCodes.set(normalizedEmail, { code, expires, attempts: 0 });
 
   console.log(`=======================================================`);
-  console.log(`CÓDIGO DE RECUPERAÇÃO DE SENHA PARA ${normalizedEmail}: ${code}`);
+  console.log(`[SECURITY] CÓDIGO DE RECUPERAÇÃO PARA ${normalizedEmail}: ${code}`);
   console.log(`=======================================================`);
 
   // Send recovery email
@@ -364,7 +569,7 @@ app.post("/api/forgot-password", async (req, res) => {
     const emailBody = `
       <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #f0f0f0; border-radius: 12px;">
         <h2 style="color: #f97316; text-align: center;">Recuperação de Senha - Petzora</h2>
-        <p>Olá, <strong>${user.firstName}</strong>!</p>
+        <p>Olá, <strong>${sanitizeInput(user.firstName)}</strong>!</p>
         <p>Recebemos uma solicitação para redefinir a senha da sua conta na Petzora.</p>
         <p>Use o código de verificação abaixo para continuar com o processo de redefinição de senha:</p>
         <div style="background-color: #f3f4f6; padding: 15px; text-align: center; border-radius: 8px; margin: 20px 0;">
@@ -404,13 +609,15 @@ app.post("/api/forgot-password", async (req, res) => {
   return res.json({ success: true, message: "Código de verificação enviado com sucesso para o seu e-mail." });
 });
 
-// API: Verify verification code
-app.post("/api/verify-reset-code", (req, res) => {
-  const { email, code } = req.body;
-  if (!email || !code) {
-    return res.status(400).json({ error: "E-mail e código são obrigatórios." });
+// API: Verify verification code with Zod schema validation
+app.post("/api/verify-reset-code", resetCodeLimiter, (req, res) => {
+  const parseResult = verifyResetCodeZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    const errMessage = parseResult.error.issues[0]?.message || "Dados inválidos.";
+    return res.status(400).json({ error: errMessage });
   }
 
+  const { email, code } = parseResult.data;
   const normalizedEmail = email.toLowerCase().trim();
   const resetData = passwordResetCodes.get(normalizedEmail);
 
@@ -423,20 +630,28 @@ app.post("/api/verify-reset-code", (req, res) => {
     return res.status(400).json({ error: "O código de verificação expirou. Solicite um novo." });
   }
 
-  if (resetData.code !== String(code).trim()) {
+  resetData.attempts += 1;
+  if (resetData.attempts > 4) {
+    passwordResetCodes.delete(normalizedEmail);
+    return res.status(400).json({ error: "Muitas tentativas incorretas. Código invalidado por segurança." });
+  }
+
+  if (!safeCompare(resetData.code, String(code).trim())) {
     return res.status(400).json({ error: "Código de verificação incorreto." });
   }
 
   return res.json({ success: true, message: "Código verificado com sucesso." });
 });
 
-// API: Reset password with verified credentials
-app.post("/api/reset-password", (req, res) => {
-  const { email, code, password } = req.body;
-  if (!email || !code || !password) {
-    return res.status(400).json({ error: "E-mail, código e nova senha são obrigatórios." });
+// API: Reset password with verified credentials and Zod schema validation
+app.post("/api/reset-password", resetCodeLimiter, (req, res) => {
+  const parseResult = resetPasswordZodSchema.safeParse(req.body);
+  if (!parseResult.success) {
+    const errMessage = parseResult.error.issues[0]?.message || "Dados inválidos.";
+    return res.status(400).json({ error: errMessage });
   }
 
+  const { email, code, password } = parseResult.data;
   const normalizedEmail = email.toLowerCase().trim();
   const resetData = passwordResetCodes.get(normalizedEmail);
 
@@ -449,7 +664,7 @@ app.post("/api/reset-password", (req, res) => {
     return res.status(400).json({ error: "O código de verificação expirou." });
   }
 
-  if (resetData.code !== String(code).trim()) {
+  if (!safeCompare(resetData.code, String(code).trim())) {
     return res.status(400).json({ error: "Código de verificação incorreto." });
   }
 
@@ -460,14 +675,14 @@ app.post("/api/reset-password", (req, res) => {
     return res.status(404).json({ error: "Usuário não encontrado." });
   }
 
-  // Update passwordHash
-  users[userIndex].passwordHash = hashPassword(password);
+  // Update password with salted hash
+  users[userIndex].passwordHash = hashPassword(password, users[userIndex].id);
   saveUsersToServer(users);
 
   // Clear reset code
   passwordResetCodes.delete(normalizedEmail);
 
-  console.log(`Senha redefinida com sucesso para o usuário ${normalizedEmail}`);
+  console.log(`[SECURITY] Senha redefinida com sucesso para o usuário ${normalizedEmail}`);
   return res.json({ success: true, message: "Sua senha foi redefinida com sucesso." });
 });
 
@@ -508,7 +723,7 @@ app.get("/api/admin/orders", (req, res) => {
 });
 
 // API: Create new order
-app.post("/api/orders", (req, res) => {
+app.post("/api/orders", paymentRateLimiter, (req, res) => {
   const newOrder = req.body;
   if (!newOrder || !newOrder.id) {
     return res.status(400).json({ error: "Invalid order data" });
@@ -793,7 +1008,7 @@ app.get("/api/mercadopago/config", (req, res) => {
 });
 
 // API: Create checkout preference (Checkout Pro)
-app.post("/api/mercadopago/preference", async (req, res) => {
+app.post("/api/mercadopago/preference", paymentRateLimiter, async (req, res) => {
   const accessToken = getMPAccessToken();
   const protocol = req.headers["x-forwarded-proto"] || "https";
   const host = req.headers["host"] || "localhost:3000";
@@ -877,7 +1092,7 @@ app.post("/api/mercadopago/preference", async (req, res) => {
 });
 
 // API: Create real-time Pix Payment
-app.post("/api/mercadopago/pix", async (req, res) => {
+app.post("/api/mercadopago/pix", paymentRateLimiter, async (req, res) => {
   const accessToken = getMPAccessToken();
   
   const generateMockPix = () => {

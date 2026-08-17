@@ -9,9 +9,12 @@ import {
   ChevronRight, 
   AlertCircle,
   Copy,
-  Barcode
+  Barcode,
+  Loader2,
+  ShieldCheck
 } from 'lucide-react';
 import { CartItem, Address, Order } from '../types';
+import { validateCPF, validateEmail } from '../utils/security';
 
 interface CheckoutProps {
   cart: CartItem[];
@@ -111,7 +114,8 @@ export default function Checkout({
     const interval = setInterval(async () => {
       try {
         const res = await fetch(`/api/mercadopago/payment-status/${paymentId}`);
-        if (!res.ok) return;
+        const contentType = res.headers.get("content-type");
+        if (!res.ok || !contentType || !contentType.includes("application/json")) return;
         const data = await res.json();
         if (data.status === 'approved' && isMounted) {
           const updatedOrder = { ...placedOrder, status: 'processing' as const };
@@ -123,7 +127,7 @@ export default function Checkout({
           clearInterval(interval);
         }
       } catch (error) {
-        console.error('Erro ao verificar status de pagamento no Checkout:', error);
+        console.warn('Erro ao verificar status de pagamento no Checkout:', error);
       }
     }, 3000);
 
@@ -142,8 +146,12 @@ export default function Checkout({
   // Handlers
   const handleNextStep = (current: Step) => {
     if (current === 'personal') {
-      if (!personalData.firstName || !personalData.lastName || !personalData.email || !personalData.phone || !personalData.cpf) {
+      if (!personalData.firstName.trim() || !personalData.lastName.trim() || !personalData.email.trim() || !personalData.phone.trim() || !personalData.cpf.trim()) {
         onShowNotification('Por favor, preencha todos os campos obrigatórios dos dados pessoais (incluindo o Número de Telefone / WhatsApp e CPF).', 'info');
+        return;
+      }
+      if (!validateEmail(personalData.email)) {
+        onShowNotification('Por favor, insira um e-mail válido para receber as atualizações do seu pedido.', 'info');
         return;
       }
       const cleanPhone = personalData.phone.replace(/\D/g, '');
@@ -151,9 +159,9 @@ export default function Checkout({
         onShowNotification('Por favor, insira um número de Telefone / WhatsApp válido com DDD (mínimo 10 dígitos).', 'info');
         return;
       }
-      const cleanCPF = personalData.cpf.replace(/\D/g, '');
-      if (cleanCPF.length !== 11) {
-        onShowNotification('Por favor, insira um CPF válido com 11 dígitos.', 'info');
+      const cpfCheck = validateCPF(personalData.cpf);
+      if (!cpfCheck.isValid) {
+        onShowNotification(cpfCheck.message || 'Por favor, insira um CPF válido.', 'info');
         return;
       }
       setCurrentStep('address');
@@ -929,31 +937,47 @@ export default function Checkout({
                 <span className="font-black text-blue-700 text-sm">R$ {placedOrder?.total ? placedOrder.total.toFixed(2).replace('.', ',') : "39,90"}</span>
               </div>
 
-              <div className="bg-white p-3.5 rounded-xl border border-gray-100 flex justify-center">
-                <div className="flex flex-col items-center space-y-1.5">
-                  {placedOrder.paymentDetails?.pixCode ? (
-                    <img 
-                      src={`https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(placedOrder.paymentDetails.pixCode)}`}
-                      alt="QR Code Pix" 
-                      className="h-44 w-44 object-contain shadow-xs bg-white p-1 rounded-lg border border-gray-100"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : placedOrder.paymentDetails?.pixQrCodeBase64 ? (
-                    <img 
-                      src={placedOrder.paymentDetails.pixQrCodeBase64.startsWith('data:') 
-                        ? placedOrder.paymentDetails.pixQrCodeBase64 
-                        : `data:image/png;base64,${placedOrder.paymentDetails.pixQrCodeBase64}`
-                      } 
-                      alt="QR Code Pix" 
-                      className="h-44 w-44 object-contain shadow-xs bg-white p-1 rounded-lg border border-gray-100"
-                      referrerPolicy="no-referrer"
-                    />
+              <div className="bg-white p-4 rounded-2xl border border-gray-100 flex flex-col items-center justify-center transition-all duration-300 animate-in fade-in duration-500 shadow-xs">
+                <div className="flex flex-col items-center space-y-3">
+                  <div className="relative flex items-center justify-center p-2 bg-slate-50 rounded-xl border border-slate-100">
+                    {placedOrder.paymentDetails?.pixCode ? (
+                      <img 
+                        src={`https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(placedOrder.paymentDetails.pixCode)}`}
+                        alt="QR Code Pix" 
+                        className="h-44 w-44 object-contain shadow-xs bg-white p-2 rounded-lg border border-gray-100 transition-opacity duration-300"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : placedOrder.paymentDetails?.pixQrCodeBase64 ? (
+                      <img 
+                        src={placedOrder.paymentDetails.pixQrCodeBase64.startsWith('data:') 
+                          ? placedOrder.paymentDetails.pixQrCodeBase64 
+                          : `data:image/png;base64,${placedOrder.paymentDetails.pixQrCodeBase64}`
+                        } 
+                        alt="QR Code Pix" 
+                        className="h-44 w-44 object-contain shadow-xs bg-white p-2 rounded-lg border border-gray-100 transition-opacity duration-300"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <div className="h-32 w-32 bg-gray-900 rounded flex items-center justify-center text-white text-[10px] text-center p-2 font-mono">
+                        [ QR CODE PIX SIMULADO ]
+                      </div>
+                    )}
+                  </div>
+                  
+                  {placedOrder.status === 'pending' ? (
+                    <div className="flex flex-col items-center space-y-1.5 animate-in fade-in duration-300">
+                      <div className="flex items-center space-x-2 text-blue-700 bg-blue-50 px-3.5 py-1.5 rounded-full border border-blue-200/70 shadow-xs">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                        <span className="text-[11px] font-bold">Aguardando confirmação do Webhook...</span>
+                      </div>
+                      <span className="text-[9px] text-gray-400 font-semibold">Válido por 1 hora • Atualização em tempo real</span>
+                    </div>
                   ) : (
-                    <div className="h-32 w-32 bg-gray-900 rounded flex items-center justify-center text-white text-[10px] text-center p-2 font-mono">
-                      [ QR CODE PIX SIMULADO ]
+                    <div className="flex items-center space-x-1.5 text-green-700 bg-green-50 px-3 py-1 rounded-full border border-green-200 text-xs font-bold animate-in fade-in duration-300">
+                      <CheckCircle size={14} className="text-green-600" />
+                      <span>Pago com sucesso ✓</span>
                     </div>
                   )}
-                  <span className="text-[9px] text-gray-400 font-semibold">Válido por 1 hora</span>
                 </div>
               </div>
             </div>
@@ -1105,38 +1129,44 @@ export default function Checkout({
             </div>
 
             {/* QR Code */}
-            <div className="bg-gray-50 p-4 rounded-2xl border border-gray-100 flex flex-col items-center justify-center">
-              {placedOrder.paymentDetails?.pixCode ? (
-                <img 
-                  src={`https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(placedOrder.paymentDetails.pixCode)}`}
-                  alt="QR Code Pix" 
-                  className="h-44 w-44 object-contain shadow-xs bg-white p-2 rounded-xl border border-gray-100"
-                  referrerPolicy="no-referrer"
-                />
-              ) : placedOrder.paymentDetails?.pixQrCodeBase64 ? (
-                <img 
-                  src={placedOrder.paymentDetails.pixQrCodeBase64.startsWith('data:') 
-                    ? placedOrder.paymentDetails.pixQrCodeBase64 
-                    : `data:image/png;base64,${placedOrder.paymentDetails.pixQrCodeBase64}`
-                  } 
-                  alt="QR Code Pix" 
-                  className="h-44 w-44 object-contain shadow-xs bg-white p-2 rounded-xl border border-gray-100"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <div className="h-36 w-36 bg-gray-900 rounded-xl flex items-center justify-center text-white text-[10px] text-center p-2 font-mono">
-                  [ QR CODE PIX SIMULADO ]
-                </div>
-              )}
+            <div className="bg-gray-50 p-5 rounded-2xl border border-gray-100 flex flex-col items-center justify-center transition-all duration-300 animate-in fade-in duration-500">
+              <div className="relative flex items-center justify-center p-2 bg-white rounded-2xl border border-gray-100 shadow-xs">
+                {placedOrder.paymentDetails?.pixCode ? (
+                  <img 
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(placedOrder.paymentDetails.pixCode)}`}
+                    alt="QR Code Pix" 
+                    className="h-44 w-44 object-contain rounded-xl transition-opacity duration-300"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : placedOrder.paymentDetails?.pixQrCodeBase64 ? (
+                  <img 
+                    src={placedOrder.paymentDetails.pixQrCodeBase64.startsWith('data:') 
+                      ? placedOrder.paymentDetails.pixQrCodeBase64 
+                      : `data:image/png;base64,${placedOrder.paymentDetails.pixQrCodeBase64}`
+                    } 
+                    alt="QR Code Pix" 
+                    className="h-44 w-44 object-contain rounded-xl transition-opacity duration-300"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="h-36 w-36 bg-gray-900 rounded-xl flex items-center justify-center text-white text-[10px] text-center p-2 font-mono">
+                    [ QR CODE PIX SIMULADO ]
+                  </div>
+                )}
+              </div>
               {placedOrder.status === 'pending' ? (
-                <span className="text-[10px] text-gray-400 font-bold mt-2.5 flex items-center space-x-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-ping"></span>
-                  <span>Aguardando confirmação de pagamento...</span>
-                </span>
+                <div className="mt-3 flex flex-col items-center space-y-1 animate-in fade-in duration-300">
+                  <div className="flex items-center space-x-2 text-blue-700 bg-blue-50/90 px-3.5 py-1.5 rounded-full border border-blue-200/70 shadow-xs">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                    <span className="text-[11px] font-bold">Aguardando confirmação do Webhook...</span>
+                  </div>
+                  <span className="text-[10px] text-gray-400 font-medium">Aprovação automática e instantânea assim que pago</span>
+                </div>
               ) : (
-                <span className="text-[10px] text-green-600 font-bold mt-2.5 flex items-center space-x-1">
+                <div className="mt-3 flex items-center space-x-1.5 text-green-700 bg-green-50 px-3.5 py-1.5 rounded-full border border-green-200 text-xs font-bold animate-in fade-in duration-300">
+                  <CheckCircle size={14} className="text-green-600" />
                   <span>Pago com sucesso ✓</span>
-                </span>
+                </div>
               )}
             </div>
 

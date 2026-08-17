@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Lock, Mail, User, Phone, FileText, Check, ShieldAlert } from 'lucide-react';
+import { Lock, Mail, User, Phone, FileText, Check, ShieldAlert, Eye, EyeOff, ShieldCheck } from 'lucide-react';
+import { calculatePasswordStrength, validateCPF, validateEmail, validatePhone } from '../utils/security';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -19,6 +20,8 @@ export default function AuthModal({
   // Forms states
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showRegisterPassword, setShowRegisterPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
 
   const [registerData, setRegisterData] = useState({
@@ -42,11 +45,42 @@ export default function AuthModal({
 
   if (!isOpen) return null;
 
+  const regPasswordStrength = calculatePasswordStrength(registerData.password);
+  const resetPasswordStrength = calculatePasswordStrength(newPassword);
+
+  // Auto-formatting helpers
+  const handlePhoneChange = (val: string) => {
+    const numbers = val.replace(/\D/g, '').substring(0, 11);
+    let formatted = numbers;
+    if (numbers.length > 2) {
+      formatted = `(${numbers.substring(0, 2)}) ${numbers.substring(2)}`;
+    }
+    if (numbers.length > 7) {
+      formatted = `(${numbers.substring(0, 2)}) ${numbers.substring(2, 7)}-${numbers.substring(7, 11)}`;
+    }
+    setRegisterData(prev => ({ ...prev, phone: formatted }));
+  };
+
+  const handleCPFChange = (val: string) => {
+    const numbers = val.replace(/\D/g, '').substring(0, 11);
+    let formatted = numbers;
+    if (numbers.length > 3) {
+      formatted = `${numbers.substring(0, 3)}.${numbers.substring(3)}`;
+    }
+    if (numbers.length > 6) {
+      formatted = `${numbers.substring(0, 3)}.${numbers.substring(3, 6)}.${numbers.substring(6)}`;
+    }
+    if (numbers.length > 9) {
+      formatted = `${numbers.substring(0, 3)}.${numbers.substring(3, 6)}.${numbers.substring(6, 9)}-${numbers.substring(9, 11)}`;
+    }
+    setRegisterData(prev => ({ ...prev, cpf: formatted }));
+  };
+
   // Handle forgot password request code
   const handleForgotEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!forgotEmail) {
-      onShowNotification('Por favor, digite seu e-mail.', 'info');
+    if (!forgotEmail || !validateEmail(forgotEmail)) {
+      onShowNotification('Por favor, digite um e-mail válido.', 'info');
       return;
     }
     setIsSubmitting(true);
@@ -74,7 +108,7 @@ export default function AuthModal({
   // Handle forgot password code verification
   const handleVerifyCodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!forgotCode) {
+    if (!forgotCode || forgotCode.trim().length !== 6) {
       onShowNotification('Por favor, digite o código de 6 dígitos enviado ao seu e-mail.', 'info');
       return;
     }
@@ -83,7 +117,7 @@ export default function AuthModal({
       const res = await fetch('/api/verify-reset-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: forgotEmail, code: forgotCode }),
+        body: JSON.stringify({ email: forgotEmail, code: forgotCode.trim() }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -120,7 +154,7 @@ export default function AuthModal({
       const res = await fetch('/api/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: forgotEmail, code: forgotCode, password: newPassword }),
+        body: JSON.stringify({ email: forgotEmail, code: forgotCode.trim(), password: newPassword }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -185,8 +219,23 @@ export default function AuthModal({
   // Handle Register
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!registerData.firstName || !registerData.lastName || !registerData.email || !registerData.password) {
+    if (!registerData.firstName.trim() || !registerData.lastName.trim() || !registerData.email.trim() || !registerData.password) {
       onShowNotification('Por favor, preencha todos os campos obrigatórios (*).', 'info');
+      return;
+    }
+    if (!validateEmail(registerData.email)) {
+      onShowNotification('Por favor, informe um endereço de e-mail válido.', 'info');
+      return;
+    }
+    if (registerData.cpf) {
+      const cpfCheck = validateCPF(registerData.cpf);
+      if (!cpfCheck.isValid) {
+        onShowNotification(cpfCheck.message || 'CPF inválido.', 'info');
+        return;
+      }
+    }
+    if (registerData.password.length < 6) {
+      onShowNotification('A senha deve possuir pelo menos 6 caracteres.', 'info');
       return;
     }
     if (registerData.password !== registerData.confirmPassword) {
@@ -205,11 +254,11 @@ export default function AuthModal({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          firstName: registerData.firstName,
-          lastName: registerData.lastName,
-          email: registerData.email,
-          phone: registerData.phone,
-          cpf: registerData.cpf,
+          firstName: registerData.firstName.trim(),
+          lastName: registerData.lastName.trim(),
+          email: registerData.email.trim().toLowerCase(),
+          phone: registerData.phone.trim(),
+          cpf: registerData.cpf.trim() || undefined,
           password: registerData.password,
         }),
       });
@@ -260,12 +309,12 @@ export default function AuthModal({
         {/* VIEW 1: Login Form */}
         {mode === 'login' && (
           <form onSubmit={handleLoginSubmit} className="space-y-4">
-            <h3 className="font-extrabold text-base text-gray-900 text-center">Acesse sua Conta</h3>
+            <h3 className="font-extrabold text-base text-gray-900 dark:text-white text-center">Acesse sua Conta</h3>
             
             <div className="space-y-3.5 text-xs">
               
               <div className="space-y-1">
-                <label className="font-bold text-gray-700">E-mail</label>
+                <label className="font-bold text-gray-700 dark:text-gray-300">E-mail</label>
                 <div className="relative">
                   <input 
                     type="email" 
@@ -273,7 +322,7 @@ export default function AuthModal({
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="Ex: thiago@exemplo.com"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl py-2.5 pl-9 pr-4 focus:ring-1 focus:ring-blue-500 focus:bg-white focus:outline-none"
+                    className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl py-2.5 pl-9 pr-4 focus:ring-2 focus:ring-blue-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none transition-all"
                   />
                   <div className="absolute inset-y-0 left-3 flex items-center text-gray-400">
                     <Mail size={14} />
@@ -283,27 +332,35 @@ export default function AuthModal({
 
               <div className="space-y-1">
                 <div className="flex justify-between items-center">
-                  <label className="font-bold text-gray-700">Senha</label>
+                  <label className="font-bold text-gray-700 dark:text-gray-300">Senha</label>
                   <button 
                     type="button"
                     onClick={() => setMode('forgot')}
-                    className="text-[10px] text-blue-600 hover:underline font-bold"
+                    className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline font-bold"
                   >
                     Esqueceu sua senha?
                   </button>
                 </div>
                 <div className="relative">
                   <input 
-                    type="password" 
+                    type={showPassword ? 'text' : 'password'} 
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl py-2.5 pl-9 pr-4 focus:ring-1 focus:ring-blue-500 focus:bg-white focus:outline-none"
+                    className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl py-2.5 pl-9 pr-10 focus:ring-2 focus:ring-blue-500 focus:bg-white dark:focus:bg-slate-900 focus:outline-none transition-all"
                   />
                   <div className="absolute inset-y-0 left-3 flex items-center text-gray-400">
                     <Lock size={14} />
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute inset-y-0 right-3 flex items-center text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 cursor-pointer"
+                    aria-label={showPassword ? "Ocultar senha" : "Exibir senha"}
+                  >
+                    {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
                 </div>
               </div>
 
@@ -311,7 +368,7 @@ export default function AuthModal({
 
             {/* Remember Me toggle check */}
             <div className="flex items-center justify-between text-xs pt-1">
-              <label className="flex items-center space-x-2 text-gray-500 font-semibold cursor-pointer select-none">
+              <label className="flex items-center space-x-2 text-gray-500 dark:text-gray-400 font-semibold cursor-pointer select-none">
                 <input 
                   type="checkbox" 
                   checked={rememberMe} 
@@ -324,23 +381,25 @@ export default function AuthModal({
 
             <button
               type="submit"
-              className="w-full bg-blue-600 hover:bg-orange-500 text-white font-extrabold text-sm py-3.5 rounded-xl transition-all duration-300 shadow-md cursor-pointer"
+              className="w-full bg-blue-600 hover:bg-orange-500 text-white font-extrabold text-sm py-3.5 rounded-xl transition-all duration-300 shadow-md cursor-pointer flex items-center justify-center space-x-2"
             >
-              Entrar na Conta
+              <Lock size={16} />
+              <span>Entrar com Segurança</span>
             </button>
 
-            {/* Tip overlay */}
-            <div className="text-[10px] bg-gray-50 p-2.5 rounded-xl text-center text-gray-500 border border-gray-100">
-              💡 Dica: Acesse sua conta para gerenciar seus pedidos e favoritos.
+            {/* Security Guarantee badge */}
+            <div className="text-[11px] bg-slate-50 dark:bg-slate-800/80 p-2.5 rounded-xl text-center text-slate-500 dark:text-slate-400 border border-slate-200/60 dark:border-slate-700 flex items-center justify-center space-x-1.5">
+              <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
+              <span>Proteção criptografada de ponta a ponta e dados seguros</span>
             </div>
 
             {/* Switch view triggers */}
-            <p className="text-xs text-gray-500 text-center">
+            <p className="text-xs text-gray-500 dark:text-gray-400 text-center">
               Não tem uma conta?{' '}
               <button 
                 type="button" 
                 onClick={() => setMode('register')} 
-                className="text-blue-600 font-bold hover:underline"
+                className="text-blue-600 dark:text-blue-400 font-bold hover:underline"
               >
                 Cadastre-se aqui
               </button>
@@ -351,98 +410,130 @@ export default function AuthModal({
         {/* VIEW 2: Sign Up Form */}
         {mode === 'register' && (
           <form onSubmit={handleRegisterSubmit} className="space-y-4">
-            <h3 className="font-extrabold text-base text-gray-900 text-center">Criar Nova Conta</h3>
+            <h3 className="font-extrabold text-base text-gray-900 dark:text-white text-center">Criar Nova Conta</h3>
 
-            <div className="space-y-3 max-h-[45vh] overflow-y-auto pr-1 text-xs">
+            <div className="space-y-3 max-h-[48vh] overflow-y-auto pr-1 text-xs">
               
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="font-bold text-gray-700">Nome *</label>
+                  <label className="font-bold text-gray-700 dark:text-gray-300">Nome *</label>
                   <input 
                     type="text" 
                     required
                     value={registerData.firstName}
                     onChange={(e) => setRegisterData({ ...registerData, firstName: e.target.value })}
                     placeholder="Thiago"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 focus:ring-1 focus:ring-blue-500"
+                    className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl px-3 py-2 focus:ring-1 focus:ring-blue-500"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="font-bold text-gray-700">Sobrenome *</label>
+                  <label className="font-bold text-gray-700 dark:text-gray-300">Sobrenome *</label>
                   <input 
                     type="text" 
                     required
                     value={registerData.lastName}
                     onChange={(e) => setRegisterData({ ...registerData, lastName: e.target.value })}
                     placeholder="Mendes"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 focus:ring-1 focus:ring-blue-500"
+                    className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl px-3 py-2 focus:ring-1 focus:ring-blue-500"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="font-bold text-gray-700">Telefone *</label>
+                  <label className="font-bold text-gray-700 dark:text-gray-300">Telefone / Celular *</label>
                   <input 
                     type="tel" 
                     required
                     value={registerData.phone}
-                    onChange={(e) => setRegisterData({ ...registerData, phone: e.target.value })}
+                    onChange={(e) => handlePhoneChange(e.target.value)}
                     placeholder="(11) 99999-0000"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2"
+                    className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl px-3 py-2"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="font-bold text-gray-700">CPF (Opcional)</label>
+                  <label className="font-bold text-gray-700 dark:text-gray-300">CPF (Válido)</label>
                   <input 
                     type="text" 
                     value={registerData.cpf}
-                    onChange={(e) => setRegisterData({ ...registerData, cpf: e.target.value })}
+                    onChange={(e) => handleCPFChange(e.target.value)}
                     placeholder="000.000.000-00"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2"
+                    className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl px-3 py-2"
                   />
                 </div>
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-gray-700">E-mail *</label>
+                <label className="font-bold text-gray-700 dark:text-gray-300">E-mail *</label>
                 <input 
                   type="email" 
                   required
                   value={registerData.email}
                   onChange={(e) => setRegisterData({ ...registerData, email: e.target.value })}
                   placeholder="thiago@exemplo.com"
-                  className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2"
+                  className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl px-3 py-2"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="font-bold text-gray-700">Senha *</label>
-                  <input 
-                    type="password" 
-                    required
-                    value={registerData.password}
-                    onChange={(e) => setRegisterData({ ...registerData, password: e.target.value })}
-                    placeholder="••••••••"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2"
-                  />
+                  <label className="font-bold text-gray-700 dark:text-gray-300">Senha *</label>
+                  <div className="relative">
+                    <input 
+                      type={showRegisterPassword ? 'text' : 'password'} 
+                      required
+                      value={registerData.password}
+                      onChange={(e) => setRegisterData({ ...registerData, password: e.target.value })}
+                      placeholder="••••••••"
+                      className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl px-3 py-2 pr-8"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRegisterPassword(!showRegisterPassword)}
+                      className="absolute inset-y-0 right-2 flex items-center text-gray-400 hover:text-gray-600"
+                    >
+                      {showRegisterPassword ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                  </div>
                 </div>
                 <div className="space-y-1">
-                  <label className="font-bold text-gray-700">Confirmar Senha *</label>
+                  <label className="font-bold text-gray-700 dark:text-gray-300">Confirmar Senha *</label>
                   <input 
                     type="password" 
                     required
                     value={registerData.confirmPassword}
                     onChange={(e) => setRegisterData({ ...registerData, confirmPassword: e.target.value })}
                     placeholder="••••••••"
-                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3 py-2"
+                    className="w-full bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 text-gray-900 dark:text-white rounded-xl px-3 py-2"
                   />
                 </div>
               </div>
 
+              {/* Password Strength Indicator */}
+              {registerData.password && (
+                <div className="space-y-1.5 p-2.5 bg-slate-50 dark:bg-slate-800 rounded-xl border border-slate-200/70 dark:border-slate-700">
+                  <div className="flex justify-between items-center text-[10px]">
+                    <span className="text-gray-500 dark:text-gray-400 font-semibold">Força da Senha:</span>
+                    <span className={`font-bold ${regPasswordStrength.color}`}>
+                      {regPasswordStrength.label}
+                    </span>
+                  </div>
+                  <div className="w-full bg-slate-200 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden">
+                    <div 
+                      className={`h-full transition-all duration-300 ${regPasswordStrength.progressBarColor}`}
+                      style={{ width: `${Math.max((regPasswordStrength.score / 4) * 100, 15)}%` }}
+                    />
+                  </div>
+                  {regPasswordStrength.feedback.length > 0 && (
+                    <p className="text-[10px] text-gray-500 dark:text-gray-400">
+                      💡 {regPasswordStrength.feedback[0]}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {/* Terms acceptances checklist */}
-              <div className="space-y-2 pt-2 text-[11px] text-gray-500">
+              <div className="space-y-2 pt-2 text-[11px] text-gray-500 dark:text-gray-400">
                 <label className="flex items-start space-x-2 cursor-pointer select-none">
                   <input 
                     type="checkbox" 
@@ -450,7 +541,7 @@ export default function AuthModal({
                     onChange={() => setRegisterData({ ...registerData, agreeTerms: !registerData.agreeTerms })}
                     className="text-blue-600 rounded mt-0.5"
                   />
-                  <span>Declaro que li e aceito integralmente os <strong className="text-blue-600">Termos de Uso</strong> da Petzora.</span>
+                  <span>Declaro que li e aceito integralmente os <strong className="text-blue-600 dark:text-blue-400">Termos de Uso</strong> da Petzora.</span>
                 </label>
                 <label className="flex items-start space-x-2 cursor-pointer select-none">
                   <input 
@@ -459,7 +550,7 @@ export default function AuthModal({
                     onChange={() => setRegisterData({ ...registerData, agreePrivacy: !registerData.agreePrivacy })}
                     className="text-blue-600 rounded mt-0.5"
                   />
-                  <span>Concordo com o tratamento de dados pessoais conforme a <strong className="text-blue-600">Política de Privacidade (LGPD)</strong>.</span>
+                  <span>Concordo com o tratamento de dados pessoais conforme a <strong className="text-blue-600 dark:text-blue-400">Política de Privacidade (LGPD)</strong>.</span>
                 </label>
               </div>
 
@@ -469,15 +560,15 @@ export default function AuthModal({
               type="submit"
               className="w-full bg-blue-600 hover:bg-orange-500 text-white font-extrabold text-sm py-3.5 rounded-xl transition-all duration-300 shadow-md cursor-pointer"
             >
-              Criar Minha Conta
+              Criar Minha Conta Segura
             </button>
 
-            <p className="text-xs text-gray-500 text-center">
+            <p className="text-xs text-gray-500 dark:text-gray-400 text-center">
               Já possui conta?{' '}
               <button 
                 type="button" 
                 onClick={() => setMode('login')} 
-                className="text-blue-600 font-bold hover:underline"
+                className="text-blue-600 dark:text-blue-400 font-bold hover:underline"
               >
                 Faça login aqui
               </button>

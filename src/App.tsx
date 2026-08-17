@@ -24,9 +24,66 @@ import AdminPanel from './components/AdminPanel';
 import PolicyPages from './components/PolicyPages';
 import AuthModal from './components/AuthModal';
 import Footer from './components/Footer';
+import ScrollProgressBar from './components/ScrollProgressBar';
+import ScrollToTopButton from './components/ScrollToTopButton';
+import ScrollMarquee from './components/ScrollMarquee';
+import TrustStats from './components/TrustStats';
+import TestimonialsScroll from './components/TestimonialsScroll';
+import CategoryParallaxBanners from './components/CategoryParallaxBanners';
+import InteractiveHowItWorks from './components/InteractiveHowItWorks';
+import FaqAccordionSection from './components/FaqAccordionSection';
+import { motion, Variants } from 'motion/react';
 
 import { Product, CartItem, Order, User } from './types';
 import { INITIAL_PRODUCTS } from './data/products';
+
+const appWrapperVariants: Variants = {
+  hidden: { opacity: 0 },
+  visible: {
+    opacity: 1,
+    transition: {
+      duration: 0.6,
+      ease: [0.22, 1, 0.36, 1],
+      staggerChildren: 0.1,
+      delayChildren: 0.05,
+    },
+  },
+};
+
+const headerVariants: Variants = {
+  hidden: { opacity: 0, y: -16 },
+  visible: {
+    opacity: 1,
+    y: 0,
+    transition: {
+      duration: 0.5,
+      ease: [0.22, 1, 0.36, 1],
+    },
+  },
+};
+
+const mainContentVariants: Variants = {
+  hidden: { opacity: 0, y: 14 },
+  visible: {
+    opacity: 1,
+    y: 0,
+    transition: {
+      duration: 0.55,
+      ease: [0.22, 1, 0.36, 1],
+    },
+  },
+};
+
+const footerVariants: Variants = {
+  hidden: { opacity: 0 },
+  visible: {
+    opacity: 1,
+    transition: {
+      duration: 0.6,
+      ease: [0.22, 1, 0.36, 1],
+    },
+  },
+};
 
 export default function App() {
   
@@ -129,6 +186,36 @@ export default function App() {
   // 7. Toast Alerts Notifications
   const [notifications, setNotifications] = useState<Array<{ id: string, msg: string, type: 'success' | 'info' }>>([]);
 
+  // 8. Theme state (light / dark) with localStorage persistence
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('petzora_theme');
+    if (saved === 'dark' || saved === 'light') return saved;
+    if (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+    return 'light';
+  });
+
+  // Sync theme with document class and localStorage
+  useEffect(() => {
+    localStorage.setItem('petzora_theme', theme);
+    if (theme === 'dark') {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+  }, [theme]);
+
+  const handleToggleTheme = () => {
+    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+    triggerNotification(theme === 'light' ? '🌙 Modo escuro ativado' : '☀️ Modo claro ativado', 'info');
+  };
+
+  const handleSetTheme = (newTheme: 'light' | 'dark') => {
+    setTheme(newTheme);
+    triggerNotification(newTheme === 'dark' ? '🌙 Modo escuro ativado' : '☀️ Modo claro ativado', 'info');
+  };
+
   // Sync state with localStorage
   useEffect(() => {
     localStorage.setItem('petzora_products', JSON.stringify(products));
@@ -171,21 +258,24 @@ export default function App() {
     const fetchOrders = async () => {
       try {
         const res = await fetch(`/api/orders?email=${encodeURIComponent(activeUser.email)}`);
-        if (res.ok) {
+        const contentType = res.headers.get("content-type");
+        if (res.ok && contentType && contentType.includes("application/json")) {
           const serverOrders = await res.json();
-          setOrders(serverOrders);
-          
-          // Sync with activeUser.orders safely without looping since dependency is only activeUser?.email
-          setActiveUser(prev => {
-            if (!prev) return null;
-            if (JSON.stringify(prev.orders) !== JSON.stringify(serverOrders)) {
-              return { ...prev, orders: serverOrders };
-            }
-            return prev;
-          });
+          if (Array.isArray(serverOrders)) {
+            setOrders(serverOrders);
+            
+            // Sync with activeUser.orders safely without looping since dependency is only activeUser?.email
+            setActiveUser(prev => {
+              if (!prev) return null;
+              if (JSON.stringify(prev.orders) !== JSON.stringify(serverOrders)) {
+                return { ...prev, orders: serverOrders };
+              }
+              return prev;
+            });
+          }
         }
       } catch (err) {
-        console.error("Error loading orders from server:", err);
+        console.warn("Could not sync orders from server, using local state:", err);
       }
     };
 
@@ -206,12 +296,15 @@ export default function App() {
     const fetchAdminOrders = async () => {
       try {
         const res = await fetch(`/api/admin/orders?email=${encodeURIComponent(activeUser.email)}`);
-        if (res.ok) {
+        const contentType = res.headers.get("content-type");
+        if (res.ok && contentType && contentType.includes("application/json")) {
           const serverOrders = await res.json();
-          setAdminOrders(serverOrders);
+          if (Array.isArray(serverOrders)) {
+            setAdminOrders(serverOrders);
+          }
         }
       } catch (err) {
-        console.error("Error loading admin orders:", err);
+        console.warn("Could not sync admin orders from server:", err);
       }
     };
 
@@ -240,7 +333,8 @@ export default function App() {
         try {
           const paymentId = order.paymentDetails?.paymentId;
           const res = await fetch(`/api/mercadopago/payment-status/${paymentId}`);
-          if (res.ok) {
+          const contentType = res.headers.get("content-type");
+          if (res.ok && contentType && contentType.includes("application/json")) {
             const data = await res.json();
             if (data.status === 'approved') {
               setOrders(prevOrders => 
@@ -262,7 +356,7 @@ export default function App() {
             }
           }
         } catch (error) {
-          console.error("Erro ao verificar status de pagamento:", error);
+          console.warn("Erro ao verificar status de pagamento:", error);
         }
       });
     }, 8000);
@@ -1203,28 +1297,44 @@ export default function App() {
   }
 
   return (
-    <div id="app-wrapper" className="min-h-screen bg-white text-gray-900 font-sans flex flex-col selection:bg-orange-100 selection:text-orange-900">
-      
+    <motion.div 
+      id="app-wrapper" 
+      initial="hidden"
+      animate="visible"
+      variants={appWrapperVariants}
+      className={`min-h-screen font-sans flex flex-col relative transition-colors duration-300 ${
+        theme === 'dark' 
+          ? 'bg-slate-950 text-slate-100 selection:bg-orange-950 selection:text-orange-200' 
+          : 'bg-white text-gray-900 selection:bg-orange-100 selection:text-orange-900'
+      }`}
+    >
+      {/* Scroll Progress Bar indicator */}
+      <ScrollProgressBar />
+
       {/* 1. Header component */}
-      <Header 
-        cart={cart}
-        wishlist={wishlist}
-        activeUser={activeUser}
-        onOpenCart={() => setIsCartOpen(true)}
-        onNavigate={handleNavigation}
-        onSelectProduct={handleSelectProduct}
-        onLoginClick={() => {
-          if (activeUser) {
-            handleLogout();
-          } else {
-            setIsAuthOpen(true);
-          }
-        }}
-        onAdminClick={() => handleNavigation('admin')}
-      />
+      <motion.div variants={headerVariants} className="w-full">
+        <Header 
+          cart={cart}
+          wishlist={wishlist}
+          activeUser={activeUser}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          onOpenCart={() => setIsCartOpen(true)}
+          onNavigate={handleNavigation}
+          onSelectProduct={handleSelectProduct}
+          onLoginClick={() => {
+            if (activeUser) {
+              handleLogout();
+            } else {
+              setIsAuthOpen(true);
+            }
+          }}
+          onAdminClick={() => handleNavigation('admin')}
+        />
+      </motion.div>
 
       {/* 2. Main content switch panels */}
-      <main className="flex-grow">
+      <motion.main variants={mainContentVariants} className="flex-grow">
         
         {/* If product detail page is active, view overrides others */}
         {activeProduct ? (
@@ -1242,20 +1352,39 @@ export default function App() {
           <>
             {/* Page View: HOME */}
             {activeView === 'home' && (
-              <div className="space-y-4">
+              <div className="space-y-0">
                 <Hero 
                   onShopNow={() => handleNavigation('shop')} 
                   onExplore={() => handleNavigation('sobre')}
                 />
+                
+                {/* Smooth Infinite Marquee */}
+                <ScrollMarquee />
+
                 <Benefits />
                 
+                {/* Category Parallax Visual Banners */}
+                <CategoryParallaxBanners 
+                  onSelectCategory={(category) => {
+                    if (category === 'dog') handleNavigation('cachorros');
+                    else if (category === 'cat') handleNavigation('gatos');
+                    else handleNavigation('shop');
+                  }}
+                />
+
                 {/* Home Catalog Highlights Grid */}
                 <div className="bg-gray-50/50 py-16">
-                  <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center mb-10">
+                  <motion.div 
+                    initial={{ opacity: 0, y: 20 }}
+                    whileInView={{ opacity: 1, y: 0 }}
+                    viewport={{ once: true, margin: '-30px' }}
+                    transition={{ duration: 0.5 }}
+                    className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center mb-10"
+                  >
                     <span className="text-[10px] font-black text-blue-600 bg-blue-100 px-2.5 py-1 rounded-full uppercase tracking-wider">Produtos Destaques</span>
                     <h3 className="text-2xl font-black text-gray-900 mt-2 font-display">Tudo para o seu melhor amigo cão</h3>
                     <p className="text-xs text-gray-500 max-w-sm mx-auto mt-1">Nossa curadoria selecionou os melhores acessórios e brinquedos inovadores.</p>
-                  </div>
+                  </motion.div>
                   <ProductGrid 
                     products={products}
                     onSelectProduct={handleSelectProduct}
@@ -1265,6 +1394,18 @@ export default function App() {
                     categoryFilter="dog"
                   />
                 </div>
+
+                {/* Interactive Purchase Step Timeline on Scroll */}
+                <InteractiveHowItWorks />
+
+                {/* Animated Stat Counters on Scroll */}
+                <TrustStats />
+
+                {/* Real Customer Stories & Reviews on Scroll */}
+                <TestimonialsScroll />
+
+                {/* Interactive FAQ Accordion on Scroll */}
+                <FaqAccordionSection />
               </div>
             )}
 
@@ -1431,10 +1572,17 @@ export default function App() {
           </>
         )}
 
-      </main>
+      </motion.main>
 
       {/* 3. Footer Section */}
-      <Footer onNavigate={handleNavigation} />
+      <motion.footer variants={footerVariants} className="w-full">
+        <Footer 
+          onNavigate={handleNavigation} 
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          onSetTheme={handleSetTheme}
+        />
+      </motion.footer>
 
       {/* 4. Sliding Sidebar Shopping Cart Panel */}
       <SidebarCart 
@@ -1477,6 +1625,9 @@ export default function App() {
         ))}
       </div>
 
-    </div>
+      {/* 7. Floating Scroll To Top Button with Progress Ring */}
+      <ScrollToTopButton />
+
+    </motion.div>
   );
 }
